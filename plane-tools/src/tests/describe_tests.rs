@@ -171,6 +171,11 @@ fn the_methods_cover_the_door_render_and_demux() {
         crate::describe::FACTS & plane::FB_CHANNEL_OPEN,
         plane::FB_CHANNEL_OPEN
     );
+    // P1-2: without this bit core never says which upstreams exchange tokens.
+    assert_eq!(
+        crate::describe::FACTS & plane::FB_UPSTREAM_BINDING_FACTS,
+        plane::FB_UPSTREAM_BINDING_FACTS,
+    );
 }
 
 #[test]

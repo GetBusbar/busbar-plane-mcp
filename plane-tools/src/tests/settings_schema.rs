@@ -111,7 +111,6 @@ fn member_schema_states_cores_tls_grammar() {
     for tls in [
         json!({"pin_spki": [hex], "trust": "CA PEM"}),
         json!({"pin_spki": [format!("sha256:{hex}"), "sha256/uT+eFxr0dLDvZwEfv4WrWgrWQshxA4AswybU3HxAWJM="]}),
-        json!({"ca_cert_pem": "CA PEM"}),
         json!({"pin_spki": [hex], "client_identity": reference}),
     ] {
         let mut registration = server();
@@ -120,6 +119,7 @@ fn member_schema_states_cores_tls_grammar() {
     }
     for tls in [
         json!({}),
+        json!({"ca_cert_pem": "CA PEM"}),
         json!({"trust": "CA PEM", "ca_cert_pem": "CA PEM"}),
         json!({"pin_spki": ["AAAA"]}),
         json!({"trust": "CA PEM", "unknown": true}),

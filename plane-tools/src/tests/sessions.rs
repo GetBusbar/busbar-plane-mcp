@@ -795,10 +795,9 @@ fn http_initialization_advertises_the_configured_mime_intersection() {
         assert_eq!(scope.effective(&cfg), accepted);
         assert!(!scope.effective(&AppsCfg::default()).enabled());
 
-        let Step::Dispatch(mut raised) = step(Some(&Raw::of(&list())), legacy, revision) else {
+        let Step::Dispatch(raised) = step(Some(&Raw::of(&list())), legacy, revision) else {
             panic!("dispatch");
         };
-        with_session_caps(&mut raised, rec.caps.as_ref().unwrap());
         assert_eq!(
             raised.to_value()["params"]["_meta"][crate::codec::META_CLIENT_CAPABILITIES],
             json!({})
@@ -944,45 +943,13 @@ fn mailbox_keys_order_by_the_clock_then_the_sequence() {
 }
 
 #[test]
-fn a_sessions_messages_are_decided_under_the_capabilities_its_initialize_declared() {
+fn a_session_record_keeps_the_capabilities_its_initialize_declared() {
     let caps = busbar_plugin_sdk::json::json!({"elicitation": {}, "extensions": {"io.modelcontextprotocol/ui": {}}});
     let mut rec = SessionRec::new(Revision::R2025_11_25, false);
     rec.caps = Some(crate::raw::Raw::of(&caps));
     assert_eq!(SessionRec::decode(&rec.encode()), Some(rec.clone()));
     let older = br#"{"v":"2025-11-25"}"#;
     assert_eq!(SessionRec::decode(older).and_then(|r| r.caps), None);
-
-    let mut call = Raw::of(
-        &busbar_plugin_sdk::json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "fs_read"}}),
-    );
-    with_session_caps(&mut call, &crate::raw::Raw::of(&caps));
-    assert_eq!(
-        call.to_value()["params"]["_meta"][crate::codec::META_CLIENT_CAPABILITIES],
-        caps
-    );
-    let mut bare = Raw::of(
-        &busbar_plugin_sdk::json::json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"}),
-    );
-    with_session_caps(&mut bare, &crate::raw::Raw::of(&caps));
-    assert_eq!(
-        bare.to_value()["params"]["_meta"][crate::codec::META_CLIENT_CAPABILITIES],
-        caps
-    );
-
-    let own = busbar_plugin_sdk::json::json!({"sampling": {}});
-    let mut declared_val = busbar_plugin_sdk::json::json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
-        "params": {"name": "fs_read", "_meta": {}}});
-    declared_val["params"]["_meta"][crate::codec::META_CLIENT_CAPABILITIES] = own.clone();
-    let mut declared = Raw::of(&declared_val);
-    with_session_caps(&mut declared, &crate::raw::Raw::of(&caps));
-    assert_eq!(
-        declared.to_value()["params"]["_meta"][crate::codec::META_CLIENT_CAPABILITIES],
-        own
-    );
-    let mut reply =
-        Raw::of(&busbar_plugin_sdk::json::json!({"jsonrpc": "2.0", "id": 6, "result": {}}));
-    with_session_caps(&mut reply, &crate::raw::Raw::of(&caps));
-    assert!(reply.to_value().get("params").is_none());
 }
 
 #[test]
@@ -1069,4 +1036,90 @@ fn step_routes_busbar_ask_reply_and_round_trips_pending_sse_ask() {
     assert_eq!(decoded, pending);
     assert!(AskReplyKey("ses1", &id).names(format!("sse_ask/ses1/{id}").as_bytes()));
     assert!(!AskReplyKey("ses2", &id).names(format!("sse_ask/ses1/{id}").as_bytes()));
+}
+
+/// P2-28: the subscriptions of a session never outgrow the record that holds them.
+#[test]
+fn long_uris_are_refused_by_the_subscription_limit_before_the_record_is_full() {
+    let mut rec = SessionRec::new(Revision::R2025_06_18, false);
+    let one = Raw::of(&json!(1));
+    let subscribe = |rec: &mut SessionRec, n: usize| {
+        let uri = format!("file:///{n:04}/{}", "u".repeat(MAX_URI_BYTES - 13));
+        let params = Raw::of(&json!({ "uri": uri }));
+        state_verb(rec, &one, "resources/subscribe", Some(&params)).map(<[_]>::len)
+    };
+    let mut held = 0;
+    let refused = loop {
+        match subscribe(&mut rec, held) {
+            Ok(_) => held += 1,
+            Err(refusal) => break refusal,
+        }
+    };
+    assert!((25..MAX_SUBSCRIPTIONS).contains(&held), "{held}");
+    assert_eq!(refused.code, crate::codec::CODE_INVALID_PARAMS);
+    assert_eq!(
+        &*refused.message,
+        "This session already holds the most subscriptions."
+    );
+    assert_eq!(rec.subs.len(), held, "the refused uri is not kept");
+    assert!(rec.encode().len() <= RECORD_MAX);
+}
+
+/// P2-24: a 2024-11-05 stream carries no resource updates, so nothing says that it does.
+#[test]
+fn a_2024_session_is_neither_offered_nor_granted_subscriptions() {
+    let discovery = br#"{"capabilities":{"resources":{}},"serverInfo":{"name":"b","version":"1"}}"#;
+    for (revision, offered) in [
+        (Revision::R2024_11_05, false),
+        (Revision::R2025_06_18, true),
+        (Revision::R2025_11_25, true),
+    ] {
+        let result =
+            crate::adapt::initialize_result(discovery, revision, &Profile::default()).to_value();
+        assert_eq!(
+            result["capabilities"]["resources"]["subscribe"],
+            json!(offered),
+            "{revision:?}"
+        );
+    }
+    let one = Raw::of(&json!(1));
+    let params = Raw::of(&json!({"uri": "file:///a"}));
+    let mut rec = SessionRec::new(Revision::R2024_11_05, true);
+    let refused = state_verb(&mut rec, &one, "resources/subscribe", Some(&params)).unwrap_err();
+    assert_eq!(refused.code, crate::codec::CODE_METHOD_NOT_FOUND);
+    assert!(rec.subs.is_empty());
+}
+
+/// P1-21: an event too large for one record is announced with its number of parts.
+#[test]
+fn the_parts_of_a_large_event_are_kept_apart_from_the_mailbox() {
+    let key = MailboxKey {
+        id: ID,
+        now_ns: 5,
+        salt: "aa",
+        seq: 1,
+    };
+    let prefix = PartsPrefix(&key).to_string();
+    assert!(!MailboxPrefix(ID).holds(prefix.as_bytes()));
+    assert_eq!(
+        parts_prefix(key.to_string().as_bytes()).as_deref(),
+        Some(prefix.as_str())
+    );
+
+    let lost = undelivered(br#"{"jsonrpc":"2.0","id":"call-1","result":{}}"#);
+    assert!(lost.starts_with("event: message\ndata: "), "{lost}");
+    assert!(
+        lost.contains(r#""id":"call-1""#) && lost.contains("error"),
+        "{lost}"
+    );
+    let notice = parts_notice(3, &lost);
+    assert_eq!(
+        read_parts_notice(notice.as_bytes()),
+        Some((3, lost.as_str()))
+    );
+    message_event(br#"{"jsonrpc":"2.0","id":1,"result":{}}"#, |event| {
+        assert_eq!(read_parts_notice(event), None, "an ordinary event");
+    });
+    let note = undelivered(br#"{"jsonrpc":"2.0","method":"notifications/progress"}"#);
+    assert!(note.is_empty(), "nobody waits on a notification");
 }

@@ -173,9 +173,11 @@ fn a_path_the_stream_names_is_posted_to_on_the_members_origin() {
         "the carried message is origin-relative too"
     );
 
+    // P2-37: a relative address replaces the last segment of the endpoint's own path.
     let mut relative = link();
     let init = sent(relative.message(&event("endpoint", "messages?sessionId=abc")));
-    assert!(!init.origin && !relative.origin_relative());
+    assert_eq!(init.call.target, "/messages?sessionId=abc");
+    assert!(init.origin && relative.origin_relative());
 
     let mut refused_path = link();
     assert_eq!(
@@ -196,15 +198,90 @@ fn unrelated_messages_are_read_in_order() {
     sent(link.message(&message(&offer())));
 }
 
+/// P1-27: an absolute address gives its path and query. Core sends them to the registered origin, so
+/// the credential goes nowhere else whichever origin the stream named.
 #[test]
-fn an_address_on_another_origin_is_never_followed() {
-    let mut link = link();
-    assert_eq!(
-        link.message(&event("endpoint", "https://elsewhere.example/messages")),
-        LinkStep::Abandon
-    );
-    assert!(link.over());
-    assert_eq!(link.first(), refused());
+fn an_absolute_address_is_posted_to_on_the_members_own_origin() {
+    for address in [
+        "https://tools.example/messages?sessionId=1",
+        "http://tools.example:8080/messages?sessionId=1",
+        "https://elsewhere.example/messages?sessionId=1",
+    ] {
+        let mut link = link();
+        let init = sent(link.message(&event("endpoint", address)));
+        assert_eq!(init.call.target, "/messages?sessionId=1", "{address}");
+        assert!(init.origin, "{address}");
+    }
+    for refused_address in [
+        "",
+        "//elsewhere.example/messages",
+        "https://user:secret@tools.example/messages",
+        "https://tools.example/messages#part",
+        "ftp://tools.example/messages",
+        "/messages\\up",
+    ] {
+        let mut link = link();
+        assert_eq!(
+            link.message(&event("endpoint", refused_address)),
+            LinkStep::Abandon,
+            "{refused_address}"
+        );
+        assert_eq!(link.first(), refused());
+    }
+}
+
+/// P1-12: the member's own requests are owed a reply at every stage, each on an exchange of its own.
+#[test]
+fn a_request_of_the_members_is_answered_whatever_the_link_is_doing() {
+    let ping = json!({"jsonrpc": "2.0", "id": 9, "method": "ping"});
+    let note = json!({"jsonrpc": "2.0", "method": "notifications/message", "params": {}});
+    let mut link = link().keeping();
+    assert!(link.reply(b"{}".to_vec()).is_none(), "no address yet");
+    sent(link.message(&event("endpoint", "/m?s=1")));
+    let owed = |link: &mut Link| {
+        assert_eq!(link.message(&message(&note)), LinkStep::Wait);
+        assert_eq!(link.message(&message(&ping)), LinkStep::Wait);
+        let notices = link.take_notices();
+        let asked = notices
+            .iter()
+            .filter(|n| crate::child::link_reply(n, "up", None).is_some())
+            .count();
+        assert_eq!(asked, 1, "{notices:?}");
+        let reply = link.reply(b"{}".to_vec()).expect("an exchange");
+        assert_eq!(reply.call.target, "/m?s=1");
+        assert!(reply.origin);
+        assert_eq!(link.posted(reply.exchange, 500), LinkStep::Wait);
+        reply.exchange
+    };
+    let mut exchanges = vec![owed(&mut link)];
+    let initialized = sent(link.message(&message(&offer())));
+    exchanges.push(owed(&mut link));
+    sent(link.posted(initialized.exchange, 202));
+    exchanges.push(owed(&mut link));
+    let result = json!({"jsonrpc": "2.0", "id": 4_000_000_001u64, "result": {"content": []}});
+    assert!(matches!(
+        link.message(&message(&result)),
+        LinkStep::Answered(_)
+    ));
+    exchanges.push(owed(&mut link));
+    exchanges.dedup();
+    assert_eq!(exchanges.len(), 4, "{exchanges:?}");
+}
+
+/// P1-12: no interactive request can reach a caller over this link, so none is invited.
+#[test]
+fn the_link_declares_no_interactive_capability() {
+    let mut asking = template();
+    asking.body = busbar_plugin_sdk::json::to_vec(&json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "read_file", "_meta": {
+            "io.modelcontextprotocol/clientCapabilities": {"sampling": {}, "elicitation": {}, "roots": {}}}}
+    }))
+    .expect("a request");
+    let mut link = Link::new(asking, refused());
+    let init = sent(link.message(&event("endpoint", "/m")));
+    let body: Value = busbar_plugin_sdk::json::parse(&init.call.body).expect("initialize");
+    assert_eq!(body["params"]["capabilities"], json!({}));
 }
 
 #[test]

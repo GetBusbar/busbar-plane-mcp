@@ -224,11 +224,11 @@ fn read_heavy_freshness_and_pattern_caches_use_rwlock() {
 #[test]
 fn synchronous_paths_do_not_duplicate_mono_ns_reads() {
     let flows = read_src("session/flows.rs");
-    let open_stream = fn_body(&flows, "fn open_stream(");
+    let opened = fn_body(&flows, "fn stream_opened(");
     assert_eq!(
-        open_stream.matches("h.mono_ns()").count(),
+        opened.matches("h.mono_ns()").count(),
         1,
-        "open_stream must read h.mono_ns() once and reuse it"
+        "stream_opened must read h.mono_ns() once and reuse it"
     );
 
     let session = read_src("session.rs");
@@ -253,7 +253,7 @@ fn synchronous_paths_do_not_duplicate_mono_ns_reads() {
 }
 
 #[test]
-fn single_ask_abi_is_advertised_and_wired_across_request_and_upstream_piece_paths() {
+fn single_ask_framing_is_advertised_and_read_by_every_upstream_piece_path() {
     let describe = read_src("describe.rs");
     assert!(
         describe.contains("plane::single_ask(d);"),
@@ -262,9 +262,7 @@ fn single_ask_abi_is_advertised_and_wired_across_request_and_upstream_piece_path
 
     let wire = read_src("wire.rs");
     for helper in [
-        "pub(crate) fn candidate_target<'a>(",
         "pub(crate) fn split_head_body(",
-        "pub(crate) fn up_body_unchanged(",
         "pub(crate) fn body_unchanged(",
         "pub(crate) fn finish_closed(",
     ] {
@@ -272,14 +270,6 @@ fn single_ask_abi_is_advertised_and_wired_across_request_and_upstream_piece_path
     }
 
     let session = read_src("session.rs");
-    assert!(
-        session.contains("wire::candidate_target(req)"),
-        "session.rs must inspect inline CANDIDATE_TARGET in request"
-    );
-    assert!(
-        session.contains("wire::up_body_unchanged(out)"),
-        "session.rs must emit UP_BODY_UNCHANGED on unmodified request bodies"
-    );
     assert!(
         session.contains("wire::finish_closed(out)"),
         "session.rs must emit FINISH_CLOSED on terminal non-streaming exchanges"

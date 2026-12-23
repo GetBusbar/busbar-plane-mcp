@@ -13,38 +13,166 @@ fn stream() -> Held {
         Arc::new(Streams::default()).hold("alice").unwrap(),
         0,
         NONCE.into(),
+        0,
     )
 }
 
+/// Servers `fs` and `git`, which publish `file:///a` to `file:///y` and `git:///a`.
+fn announced() -> Announced {
+    let mut book = Book::default();
+    let uris = |scheme: &str| {
+        ('a'..='y')
+            .map(|name| (format!("{scheme}:///{name}"), 0))
+            .collect()
+    };
+    for (server, scheme) in [("fs", "file"), ("git", "git")] {
+        book.servers.insert(
+            server.into(),
+            ByServer {
+                lists: [0; 3],
+                uris: uris(scheme),
+            },
+        );
+    }
+    Announced {
+        book: Mutex::new(book),
+    }
+}
+
 fn visible(server: Option<&str>) -> BTreeMap<String, Option<String>> {
-    BTreeMap::from([("file:///a".into(), server.map(str::to_owned))])
+    ('a'..='y')
+        .map(|name| (format!("file:///{name}"), server.map(str::to_owned)))
+        .collect()
+}
+
+/// P1-25: every subscribed resource is watched, those subscribed after the stream opened included.
+#[test]
+fn a_stream_is_told_of_every_resource_its_session_subscribes_to() {
+    let (mut stream, announced) = (stream(), announced());
+    let grants = visible(Some("fs"));
+    let one = crate::sessions::Subs::of(&["file:///a"]);
+    announced.updated("fs", "file:///a");
+    stream.gather(&announced, &one, &grants, announced.last());
+    let first = stream.batch();
+    assert_eq!(first, [Resource::new("fs", "file:///a").unwrap()]);
+    assert!(stream.batch().is_empty(), "told once");
+
+    let both = crate::sessions::Subs::of(&["file:///a", "file:///b"]);
+    announced.updated("fs", "file:///b");
+    announced.updated("fs", "file:///a");
+    announced.updated("fs", "file:///a");
+    announced.updated("fs", "file:///c");
+    stream.gather(&announced, &both, &grants, announced.last());
+    assert_eq!(
+        stream.batch(),
+        [
+            Resource::new("fs", "file:///a").unwrap(),
+            Resource::new("fs", "file:///b").unwrap(),
+        ]
+    );
+    stream.gather(&announced, &both, &grants, announced.last());
+    assert!(stream.batch().is_empty(), "nothing new was announced");
+}
+
+/// An update announced while permission was being asked is heard again by the next round.
+#[test]
+fn an_update_during_a_round_is_never_lost() {
+    let (mut stream, announced) = (stream(), announced());
+    let grants = visible(Some("fs"));
+    let subs = crate::sessions::Subs::of(&["file:///a"]);
+    let upto = announced.last();
+    announced.updated("fs", "file:///a");
+    stream.gather(&announced, &crate::sessions::Subs::default(), &grants, upto);
+    assert!(stream.batch().is_empty());
+    stream.gather(&announced, &subs, &grants, announced.last());
+    assert_eq!(stream.batch().len(), 1);
 }
 
 #[test]
-fn only_the_immutable_route_can_supply_a_pending_update() {
-    let mut stream = stream();
-    let subs = crate::sessions::Subs::of(&["file:///a", "file:///b"]);
-    let grants = visible(Some("fs"));
-    stream.hear("file:///a");
-    assert_eq!(stream.pending(), None);
-    assert_eq!(
-        stream.register(&subs, &grants).as_deref(),
-        Some("fs\nfile:///a")
-    );
-    stream.hear("file:///b");
-    assert_eq!(stream.pending(), None);
-    stream.hear("file:///a");
-    stream.hear("file:///a");
-    let update = stream.pending().unwrap();
-    assert_eq!(stream.pending(), None);
-    assert!(update.allowed(&subs, &grants));
-    assert!(!update.allowed(&crate::sessions::Subs::default(), &grants));
-    assert!(!update.allowed(&subs, &visible(Some("other"))));
-    assert!(!update.allowed(&subs, &visible(None)));
-    assert!(!update.allowed(&subs, &BTreeMap::new()));
+fn a_batch_is_bounded_and_the_rest_waits_its_turn() {
+    let (mut stream, announced) = (stream(), announced());
+    let names: Vec<String> = ('a'..='y').map(|name| format!("file:///{name}")).collect();
+    let uris: Vec<&str> = names.iter().map(String::as_str).collect();
+    let subs = crate::sessions::Subs::of(&uris);
+    for uri in &uris {
+        announced.updated("fs", uri);
+    }
+    stream.gather(&announced, &subs, &visible(Some("fs")), announced.last());
+    let (first, second) = (stream.batch(), stream.batch());
+    assert_eq!((first.len(), second.len()), (BATCH, uris.len() - BATCH));
+    assert!(first.iter().all(|resource| !second.contains(resource)));
+}
+
+#[test]
+fn only_the_one_visible_publisher_of_a_uri_can_update_it() {
+    let subs = crate::sessions::Subs::of(&["file:///a"]);
+    for (grants, told) in [
+        (visible(Some("fs")), 1),
+        (visible(Some("git")), 0),
+        (visible(None), 0),
+        (BTreeMap::new(), 0),
+    ] {
+        let (mut stream, announced) = (stream(), announced());
+        announced.updated("fs", "file:///a");
+        stream.gather(&announced, &subs, &grants, announced.last());
+        assert_eq!(stream.batch().len(), told, "{grants:?}");
+    }
+    let resource = Resource::new("fs", "file:///a").unwrap();
+    assert!(resource.allowed(&subs, &visible(Some("fs"))));
+    assert!(!resource.allowed(&crate::sessions::Subs::default(), &visible(Some("fs"))));
+    assert!(!resource.allowed(&subs, &visible(Some("other"))));
+    assert!(!resource.allowed(&subs, &visible(None)));
     assert!(Resource::new("fs\nsub", "uri").is_none());
     assert!(Resource::new("fs", "sub\nuri").is_none());
-    assert!(Resource::new("fs", &"x".repeat(126)).is_none());
+}
+
+/// P2-25: a uri a session may subscribe to is one its stream can be told of.
+#[test]
+fn a_uri_as_long_as_a_subscription_may_be_is_watched_and_replayed() {
+    let uri = "u".repeat(crate::sessions::MAX_URI_BYTES);
+    let resource = Resource::new("fs", &uri).expect("watched");
+    assert_eq!(Resource::decode(&resource.encode()), Some(resource));
+    assert!(Resource::new("fs", &"u".repeat(MAX_RESOURCE_BYTES)).is_none());
+}
+
+/// P2-4: a list change is heard only from a server the caller is granted.
+#[test]
+fn a_list_change_is_told_only_to_callers_granted_its_server() {
+    let announced = announced();
+    let before = announced.last();
+    announced.list_changed("git", 0);
+    announced.list_changed("fs", 2);
+    assert_eq!(
+        announced.lists_since(before, |server| server == "fs"),
+        [false, false, true]
+    );
+    assert_eq!(announced.lists_since(before, |_| true), [true, false, true]);
+    assert_eq!(
+        announced.lists_since(announced.last(), |_| true),
+        [false; 3]
+    );
+}
+
+/// An upstream cannot grow the book: what the configuration does not name is dropped.
+#[test]
+fn an_announcement_of_anything_unpublished_is_not_kept() {
+    let announced = announced();
+    announced.updated("fs", "file:///zz");
+    announced.updated("nobody", "file:///a");
+    announced.list_changed("nobody", 0);
+    announced.list_changed("fs", 3);
+    assert_eq!(announced.last(), 0);
+    assert!(!announced.updated_since(0, "fs", "file:///zz"));
+    announced.book(|book| assert_eq!(book.servers.len(), 2));
+}
+
+/// P2-26: a resumed stream numbers on from the highest event its caller may hold.
+#[test]
+fn a_resumed_stream_continues_its_numbering() {
+    let mut stream = stream();
+    stream.resume(7);
+    assert_eq!(stream.stamp(2), Some(8));
+    assert_eq!(stream.stamp(1), Some(10));
 }
 
 #[test]
@@ -67,12 +195,14 @@ fn quiet_ticks_and_grant_lapse() {
 fn each_writer_prunes_only_its_own_window_and_never_wraps() {
     let mut stream = stream();
     for n in 1..=64 {
-        assert_eq!(stream.stamp(), Some((n, None)));
+        assert_eq!(stream.stamp(1), Some(n));
+        assert_eq!(outlived(n), None);
     }
-    assert_eq!(stream.stamp(), Some((65, Some(1))));
-    stream.next_event = Some(u64::MAX);
-    assert_eq!(stream.stamp(), Some((u64::MAX, Some(u64::MAX - 64))));
-    assert_eq!(stream.stamp(), None);
+    assert_eq!((stream.stamp(1), outlived(65)), (Some(65), Some(1)));
+    stream.next_event = Some(u64::MAX - 1);
+    assert_eq!(stream.stamp(1), Some(u64::MAX - 1));
+    assert_eq!(stream.stamp(1), None);
+    assert_eq!(stream.stamp(1), None);
 }
 
 #[test]

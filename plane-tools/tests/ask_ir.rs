@@ -2,105 +2,83 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 use busbar_plane_tools::{
-    ir::{Completion, Error},
+    ir::Error,
     registry::{self, Revision},
 };
 
-#[test]
-fn completion_distinguishes_absent_and_malformed_discriminators() {
-    let revision = Revision::R2026_07_28;
-    let legacy = registry::read_result(revision, br#"{}"#).unwrap();
-    assert_eq!(legacy.completion, Completion::Complete);
-    assert!(!legacy.explicit_completion);
-    let typed = registry::read_result(revision, br#"{"resultType":"complete"}"#).unwrap();
-    assert_eq!(typed.completion, Completion::Complete);
-    assert!(typed.explicit_completion);
-    for body in [br#"{"resultType":null}"#.as_slice(), br#"{"resultType":7}"#] {
-        assert_eq!(
-            registry::read_result(revision, body).unwrap_err(),
-            Error("resultType")
-        );
-    }
-    let extended = br#"{"content":[],"type":"report"}"#;
-    let result = registry::read_result(revision, extended).unwrap();
-    assert_eq!(result.completion, Completion::Complete);
-    let mut written = Vec::new();
-    registry::write_result(revision, &result, &mut written).unwrap();
-    assert_eq!(
-        busbar_plugin_sdk::json::parse::<busbar_plugin_sdk::json::Value>(&written).unwrap(),
-        busbar_plugin_sdk::json::parse::<busbar_plugin_sdk::json::Value>(extended).unwrap()
-    );
-    let ask = registry::read_result(
-        revision,
-        br#"{"resultType":"complete","type":"input_required"}"#,
-    )
-    .unwrap();
-    assert_eq!(ask.completion, Completion::InputRequired);
+const REVISIONS: [Revision; 4] = [
+    Revision::R2024_11_05,
+    Revision::R2025_06_18,
+    Revision::R2025_11_25,
+    Revision::R2026_07_28,
+];
+
+/// One server request, as it arrives on a stream.
+fn ask(method: &str, params: &str) -> String {
+    format!(r#"{{"jsonrpc":"2.0","id":"ask","method":"{method}","params":{params}}}"#)
 }
 
 #[test]
-fn malformed_elicitation_is_refused_before_it_can_be_written() {
+fn malformed_elicitation_is_refused_when_it_is_read() {
     for params in [
         r#"{"message":7,"requestedSchema":{"type":"object","properties":{}}}"#,
         r#"{"message":"Consent","mode":"url","elicitationId":"consent"}"#,
         r#"{"message":"Consent","requestedSchema":[]}"#,
     ] {
-        let body = format!(
-            r#"{{"resultType":"input_required","inputRequests":{{"ask":{{"method":"elicitation/create","params":{params}}}}}}}"#
+        let body = ask("elicitation/create", params);
+        assert!(
+            registry::read_request(Revision::R2026_07_28, body.as_bytes()).is_err(),
+            "{params}"
         );
-        assert!(registry::read_result(Revision::R2026_07_28, body.as_bytes()).is_err());
     }
 }
 
 #[test]
 fn an_otherwise_valid_form_refuses_an_unknown_mode() {
-    use busbar_plugin_sdk::json::{json, to_vec};
-
-    let mut input = json!({"resultType":"input_required","inputRequests":{"ask":{
-        "method":"elicitation/create",
-        "params":{"message":"Consent","mode":"form","requestedSchema":{"type":"object","properties":{}}}
-    }}});
-    let valid = to_vec(&input).unwrap();
-    registry::read_result(Revision::R2026_07_28, &valid).expect("a complete form");
-    input["inputRequests"]["ask"]["params"]["mode"] = json!("other");
-    let unknown = to_vec(&input).unwrap();
+    let form = |mode: &str| {
+        ask(
+            "elicitation/create",
+            &format!(
+                r#"{{"message":"Consent","mode":"{mode}","requestedSchema":{{"type":"object","properties":{{}}}}}}"#
+            ),
+        )
+    };
+    registry::read_request(Revision::R2026_07_28, form("form").as_bytes()).expect("a form");
     assert_eq!(
-        registry::read_result(Revision::R2026_07_28, &unknown).unwrap_err(),
+        registry::read_request(Revision::R2026_07_28, form("other").as_bytes()).unwrap_err(),
         Error("params.mode")
     );
 }
 
+/// A form that names its mode is a form in the revision that has no other: the word is left out.
 #[test]
-fn revision_refuses_input_requests_even_without_the_result_discriminator() {
-    let body = br#"{"inputRequests":{"ask":{"method":"roots/list","params":{}}}}"#;
-    let result = registry::read_result(Revision::R2026_07_28, body).unwrap();
-    for revision in [
-        Revision::R2024_11_05,
-        Revision::R2025_06_18,
-        Revision::R2025_11_25,
-    ] {
-        let mut out = b"untouched".to_vec();
-        assert!(registry::write_result(revision, &result, &mut out).is_err());
-        assert_eq!(out, b"untouched");
-    }
+fn an_explicit_form_reaches_a_revision_that_has_only_forms() {
+    let body = ask(
+        "elicitation/create",
+        r#"{"message":"Consent","mode":"form","requestedSchema":{"type":"object","properties":{}}}"#,
+    );
+    let request = registry::read_request(Revision::R2026_07_28, body.as_bytes()).unwrap();
+    let mut out = Vec::new();
+    registry::write_request(Revision::R2025_06_18, &request, None, &mut out).unwrap();
+    let written = String::from_utf8(out).unwrap();
+    assert!(!written.contains(r#""mode""#), "{written}");
+    assert!(written.contains(r#""requestedSchema""#), "{written}");
 }
 
 #[test]
 fn elicitation_forms_urls_and_roots_roundtrip_without_losing_extensions() {
-    for request in [
-        r#"{"method":"roots/list","params":{"_meta":{"trace":"root"}}}"#,
-        r#"{"method":"elicitation/create","params":{"message":"Fill form","requestedSchema":{"type":"object","properties":{"name":{"type":"string"}}},"_meta":{"trace":"form"}}}"#,
-        r#"{"method":"elicitation/create","params":{"mode":"url","message":"Consent","url":"https://example.test","elicitationId":"consent","_meta":{"trace":"url"}}}"#,
+    for (method, params) in [
+        ("roots/list", r#"{"_meta":{"trace":"root"}}"#),
+        (
+            "elicitation/create",
+            r#"{"message":"Fill form","requestedSchema":{"type":"object","properties":{"name":{"type":"string"}}},"_meta":{"trace":"form"}}"#,
+        ),
+        (
+            "elicitation/create",
+            r#"{"mode":"url","message":"Consent","url":"https://example.test","elicitationId":"consent","_meta":{"trace":"url"}}"#,
+        ),
     ] {
-        let body =
-            format!(r#"{{"resultType":"input_required","inputRequests":{{"ask":{request}}}}}"#);
-        let result = registry::read_result(Revision::R2026_07_28, body.as_bytes()).unwrap();
-        let mut out = Vec::new();
-        registry::write_result(Revision::R2026_07_28, &result, &mut out).unwrap();
-        let original: busbar_plugin_sdk::json::Value =
-            busbar_plugin_sdk::json::parse(body.as_bytes()).unwrap();
-        let written: busbar_plugin_sdk::json::Value = busbar_plugin_sdk::json::parse(&out).unwrap();
-        assert_eq!(written, original);
+        assert_round_trip(Revision::R2026_07_28, ask(method, params).as_bytes());
     }
 }
 
@@ -113,13 +91,20 @@ fn sampling_requires_typed_messages_and_tool_definitions() {
         r#"{"messages":[{"role":"assistant","content":{"type":"tool_use","name":"lookup","input":{}}}],"maxTokens":80}"#,
         r#"{"messages":[],"maxTokens":80,"tools":[{"name":"lookup"}]}"#,
     ] {
-        let body = format!(
-            r#"{{"inputRequests":{{"ask":{{"method":"sampling/createMessage","params":{params}}}}}}}"#
-        );
+        let body = ask("sampling/createMessage", params);
         assert!(
-            registry::read_result(Revision::R2026_07_28, body.as_bytes()).is_err(),
+            registry::read_request(Revision::R2026_07_28, body.as_bytes()).is_err(),
             "{params}"
         );
+    }
+}
+
+/// 2024-11-05 has no `message` on a progress notification, and reads one that carries it.
+#[test]
+fn progress_with_a_message_is_read_in_every_revision() {
+    let body = br#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"p","progress":1,"message":"half"}}"#;
+    for revision in REVISIONS {
+        registry::read_request(revision, body).unwrap_or_else(|e| panic!("{revision:?}: {e:?}"));
     }
 }
 
@@ -155,12 +140,10 @@ fn tool_controls_are_refused_before_writing_any_envelope_bytes() {
         ),
     ] {
         let params = format!(r#"{{"name":"lookup",{control},"vendor":true}}"#);
-        let call = registry::read_tool_call(source, params.as_bytes()).unwrap();
         let body = format!(r#"{{"method":"tools/call","id":1,"params":{params}}}"#);
         let request = registry::read_request(source, body.as_bytes()).unwrap();
         for &revision in unsupported {
             let mut out = b"prefix".to_vec();
-            assert!(registry::write_tool_call(revision, &call, &mut out).is_err());
             assert!(registry::write_request(revision, &request, None, &mut out).is_err());
             assert_eq!(out, b"prefix");
         }
@@ -183,17 +166,6 @@ fn malformed_known_notification_parameters_are_refused() {
     let body =
         br#"{"method":"notifications/progress","params":{"progressToken":"p","progress":"half"}}"#;
     assert!(registry::read_request(Revision::R2026_07_28, body).is_err());
-}
-
-#[test]
-fn a_reserved_call_control_cannot_bypass_the_writer_as_an_extension() {
-    let mut call =
-        registry::read_tool_call(Revision::R2026_07_28, br#"{"name":"lookup"}"#).unwrap();
-    call.extensions
-        .push(("task".into(), busbar_plane_tools::ir::Json::EMPTY_OBJECT));
-    let mut out = Vec::new();
-    assert!(registry::write_tool_call(Revision::R2024_11_05, &call, &mut out).is_err());
-    assert!(out.is_empty());
 }
 
 fn assert_round_trip(revision: Revision, bytes: &[u8]) {
@@ -293,4 +265,30 @@ fn task_status_requires_the_session_retention_field_even_when_unlimited() {
     let missing = br#"{"method":"notifications/tasks/status","params":{"taskId":"t","createdAt":"2025-11-25T00:00:00Z","lastUpdatedAt":"2025-11-25T00:00:00Z","status":"working"}}"#;
     assert!(registry::read_request(Revision::R2025_11_25, missing).is_err());
     assert_round_trip(Revision::R2025_11_25, br#"{"method":"notifications/tasks/status","params":{"taskId":"t","createdAt":"2025-11-25T00:00:00Z","lastUpdatedAt":"2025-11-25T00:00:00Z","status":"working","ttl":null}}"#);
+}
+
+/// P0-1: a request may carry any number of members its schema does not name. They are kept in
+/// first-seen order, a repeated one with its last value, at a cost that grows with their number.
+#[test]
+fn any_number_of_unknown_members_is_read_in_linear_time() {
+    use std::fmt::Write as _;
+
+    let mut params = String::from(r#"{"name":"lookup""#);
+    for n in 0..200_000 {
+        write!(params, r#","v{n}":{n}"#).unwrap();
+    }
+    params.push_str(r#","v3":"last"}"#);
+    let started = std::time::Instant::now();
+    let call = registry::read_tool_call(Revision::R2026_07_28, params.as_bytes()).unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(20),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(call.extensions.len(), 200_000);
+    for (at, value) in [(0, "0"), (3, r#""last""#), (199_999, "199999")] {
+        let (name, held) = &call.extensions[at];
+        assert_eq!(name.as_ref(), format!("v{at}"));
+        assert_eq!(held.bytes(), value.as_bytes());
+    }
 }
