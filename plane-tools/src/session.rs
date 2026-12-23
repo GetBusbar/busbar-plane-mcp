@@ -810,7 +810,7 @@ impl Call {
         Ok(id)
     }
 
-    pub(crate) fn finish(&mut self, out: &mut Out<'_>) -> Result<(), Fail> {
+    pub(crate) fn finish(&mut self, out: &mut impl Writer) -> Result<(), Fail> {
         if self.child_finished {
             return Ok(());
         }
@@ -1055,7 +1055,7 @@ impl Call {
 
     pub(crate) fn answer(
         &mut self,
-        out: &mut Out<'_>,
+        out: &mut impl Writer,
         status: u32,
         body: &[u8],
     ) -> Result<(), Fail> {
@@ -1088,14 +1088,14 @@ impl Call {
 
     /// Answer the line with nothing yet: what the request comes to is written later, on the carrier.
     /// A held `2024-11-05` link is let go with the session, which has to outlive this answer.
-    pub(crate) fn answer_later(&mut self, out: &mut Out<'_>) -> Result<(), Fail> {
+    pub(crate) fn answer_later(&mut self, out: &mut impl Writer) -> Result<(), Fail> {
         self.held_link = false;
         self.answer(out, 200, &[])
     }
 
     pub(super) fn answer_maybe_unchanged(
         &mut self,
-        out: &mut Out<'_>,
+        out: &mut impl Writer,
         status: u32,
         body: &[u8],
         upstream_body: Option<&[u8]>,
@@ -1112,7 +1112,7 @@ impl Call {
 
     fn answer_unheld(
         &mut self,
-        out: &mut Out<'_>,
+        out: &mut impl Writer,
         status: u32,
         body: &[u8],
         upstream_body: Option<&[u8]>,
@@ -1239,7 +1239,7 @@ impl Call {
     }
 
     /// Refuses the request, or settles a runner's task as `failed` instead of replying to the caller.
-    pub(crate) fn refuse(&mut self, out: &mut Out<'_>, refusal: &Refusal) -> Result<(), Fail> {
+    pub(crate) fn refuse(&mut self, out: &mut impl Writer, refusal: &Refusal) -> Result<(), Fail> {
         if let Some(ses) = self.ses.as_mut() {
             ses.session_touch = None;
         }
@@ -2273,7 +2273,7 @@ enum GatedStream {
 
 /// Server-initiated records cannot use the carrier's out-of-band EMIT path under a gate.
 /// Refuse this call and cancel its upstream before any of those records can reach the caller.
-pub(crate) fn refuse_unscreened(s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
+pub(crate) fn refuse_unscreened(s: &mut Call, out: &mut impl Writer) -> Result<(), Fail> {
     s.failed = true;
     s.defer_close = true;
     s.gated_stream = GatedStream::Refused;
@@ -2344,7 +2344,7 @@ impl Mcp {
                 s.sse_ask_buf.clear();
                 s.sse_ask_buf.extend_from_slice(bytes);
                 let msg = std::mem::take(&mut s.sse_ask_buf);
-                let res = self.relay_sse_ask(h, s, begun, &msg, out);
+                let res = self.relay_sse_ask(|| h.random::<16>().ok(), s, begun, &msg, out);
                 s.sse_ask_buf = msg;
                 if !res? {
                     return Ok(false);
@@ -2374,7 +2374,7 @@ impl Mcp {
         s: &mut Call,
         begun: bool,
         refusal: &AskRefusal,
-        out: &mut Out<'_>,
+        out: &mut impl Writer,
     ) -> Result<bool, Fail> {
         let (refusal, line) = refusal.for_call(admitted);
         if begun {
@@ -2390,13 +2390,14 @@ impl Mcp {
     /// Judge one request the member put on the call's stream and store the ask, whose event is written
     /// once the store has answered ([`Mcp::sse_asks_stored`]). `Ok(false)`: the call was refused over
     /// it, because an ask nobody will answer leaves the member waiting until the call times out.
+    /// `nonce` names the ask to the caller.
     fn relay_sse_ask(
         &self,
-        h: &Host,
+        nonce: impl FnOnce() -> Option<[u8; 16]>,
         s: &mut Call,
         begun: bool,
         message: &[u8],
-        out: &mut Out<'_>,
+        out: &mut impl Writer,
     ) -> Result<bool, Fail> {
         let Some(admitted) = s.admitted.clone() else {
             return Ok(true);
@@ -2544,7 +2545,7 @@ impl Mcp {
                 out,
             );
         }
-        let raw_rand = h.random::<16>().map_err(|_| Fail::unsupported())?;
+        let raw_rand = nonce().ok_or_else(Fail::unsupported)?;
         const DIGITS: &[u8; 16] = b"0123456789abcdef";
         let mut quoted = [0u8; 45];
         quoted[0] = b'"';
@@ -2645,7 +2646,7 @@ impl Mcp {
         &self,
         s: &mut Call,
         asks: &BTreeMap<u32, bool>,
-        out: &mut Out<'_>,
+        out: &mut impl Writer,
     ) -> Result<(), Fail> {
         let mut asked = false;
         for (check, stored) in asks {
@@ -2834,7 +2835,7 @@ impl Mcp {
         &self,
         s: &mut Call,
         target: &Target<'_>,
-        out: &mut Out<'_>,
+        out: &mut impl Writer,
     ) -> Result<(), Fail> {
         let Some(reply) = s.sse_ask_reply.as_ref() else {
             return Ok(());
@@ -5652,7 +5653,7 @@ impl Mcp {
     /// Emits the call's audit row (no `LK_CHAIN` STORE: core rejects instance-wide writes on data units).
     pub(crate) fn record_line(
         &self,
-        out: &mut Out<'_>,
+        out: &mut impl Writer,
         buf: &mut Vec<u8>,
         line: &CallLine,
     ) -> Result<(), Fail> {
@@ -5801,7 +5802,7 @@ impl Mcp {
 
     pub(crate) fn channel_send(
         &self,
-        out: &mut Out<'_>,
+        out: &mut impl Writer,
         message: &impl serde::Serialize,
         flags: u32,
     ) -> Result<(), Fail> {
@@ -5809,7 +5810,7 @@ impl Mcp {
     }
 
     /// Writes a message to the child; without `MSG_ASK`, it is sent immediately without queuing.
-    fn channel_write(&self, out: &mut Out<'_>, message: &[u8], flags: u32) -> Result<(), Fail> {
+    fn channel_write(&self, out: &mut impl Writer, message: &[u8], flags: u32) -> Result<(), Fail> {
         out.put_pod_tail(
             tag::EX_MSG,
             &ExMsg {
@@ -7357,6 +7358,10 @@ mod stdio_greeting_tests;
 mod core_refusal_tests;
 
 #[cfg(test)]
+#[path = "tests/session_flow_tests.rs"]
+pub(crate) mod session_flow_tests;
+
+#[cfg(test)]
 mod listing_page_transport_tests {
     use super::*;
     use crate::ladder::{Answer, Ladder};
@@ -7709,29 +7714,36 @@ mod attempt_head_tests {
     }
 
     #[test]
-    fn demux_list_changed_broadcasts_on_shared_key_and_preserves_resight() {
-        for (method, expected_flags) in [
-            (
-                "notifications/tools/list_changed",
-                plane::DX_RESIGHT | plane::DX_BROADCAST,
-            ),
-            ("notifications/prompts/list_changed", plane::DX_BROADCAST),
-            ("notifications/resources/list_changed", plane::DX_BROADCAST),
-        ] {
+    fn a_list_change_is_recorded_for_its_server_and_only_tools_look_again() {
+        let section = crate::statement::test_support::read_tools_section(
+            br#"{"fs": {"url": "https://mcp.example/fs", "pin": {"mechanism": "unpinned"}}}"#,
+        )
+        .expect("section");
+        let announced = crate::held::Announced::of(
+            section.servers.keys(),
+            &crate::catalogue::Catalogue::build(1, &section),
+        );
+        for (slot, (method, flags)) in [
+            ("notifications/tools/list_changed", plane::DX_RESIGHT),
+            ("notifications/prompts/list_changed", 0),
+            ("notifications/resources/list_changed", 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let before = announced.last();
             let mut out = Reply::new();
-            assert!(demux_list_changed(method, &mut out).unwrap());
+            demux_list_changed(method, &announced, "fs", &mut out).unwrap();
             let mut recs = Records::new(out.as_bytes()).flatten();
             let rec = recs.next().expect("DEMUX");
             assert_eq!(rec.tag, tag::DEMUX);
-            let (head, tail) = rec.pod_tail::<DemuxRec>().unwrap();
-            assert_eq!(head.slot, 0);
-            assert_eq!(head.flags, expected_flags);
-            assert_eq!(tail, crate::held::LIST_CHANGED_SIGNAL_KEY.as_bytes());
-            assert!(recs.next().is_none());
+            let (dx, tail) = rec.pod_tail::<DemuxRec>().unwrap();
+            assert_eq!((dx.slot, dx.flags), (0, flags), "{method}");
+            assert!(tail.is_empty() && recs.next().is_none());
+            let mut heard = [false; 3];
+            heard[slot] = true;
+            assert_eq!(announced.lists_since(before, |_| true), heard, "{method}");
         }
-        let mut out = Reply::new();
-        assert!(!demux_list_changed("notifications/other", &mut out).unwrap());
-        assert!(out.as_bytes().is_empty());
     }
 
     #[test]
@@ -7811,51 +7823,7 @@ mod attempt_head_tests {
     }
 
     #[test]
-    fn single_ask_candidate_target_and_coalesced_head_body_decode() {
-        use busbar_plugin_sdk::types::Slice;
-
-        let target = Target {
-            attempt: 1,
-            flags: 0,
-            protocol: Str::new("mcp"),
-            member: Str::new("fs"),
-            base_path: Str::new("/mcp"),
-            upstream: Str::new("fs"),
-            provider: Str::new("{}"),
-            params: Slice::EMPTY,
-            admission: Bytes::EMPTY,
-        };
-        let mut identity = Reply::new();
-        plane::encode_candidate_target(&mut identity, &target).unwrap();
-
-        let req_without_flag = PlaneReq {
-            route: route::MCP,
-            flags: 0,
-            auth: plane::CALLER_HOLDER,
-            _r: 0,
-            method: Str::new("POST"),
-            path: Str::new("/mcp"),
-            query: Str::EMPTY,
-            headers: Slice::EMPTY,
-            identity: Bytes::new(identity.as_bytes()),
-            request_id: 1,
-            carrier: 0,
-            work: Str::EMPTY,
-            ticket_record: Bytes::EMPTY,
-        };
-        assert!(wire::candidate_target(&req_without_flag).is_none());
-
-        let req_with_flag = PlaneReq {
-            flags: plane::RQ_INLINE_TARGET,
-            ..req_without_flag
-        };
-        let cand = wire::candidate_target(&req_with_flag).expect("CANDIDATE_TARGET");
-        assert_eq!(cand.attempt, 1);
-        assert_eq!(cand.protocol, "mcp");
-        assert_eq!(cand.member, "fs");
-        assert_eq!(cand.base_path, "/mcp");
-        assert_eq!(cand.upstream, "fs");
-
+    fn a_coalesced_head_and_body_are_split() {
         let mut head = Reply::new();
         head.put_pod(generic::H_STATUS, &U32Rec { value: 200, _r: 0 })
             .unwrap();
@@ -7881,13 +7849,7 @@ mod attempt_head_tests {
     }
 
     #[test]
-    fn single_ask_unchanged_markers_and_can_finish_closed_guards() {
-        let mut up = Reply::new();
-        wire::up_body_unchanged(&mut up).unwrap();
-        let up_rec = Records::new(up.as_bytes()).next().unwrap().unwrap();
-        assert_eq!(up_rec.tag, tag::UP_BODY_UNCHANGED);
-        assert!(up_rec.body.is_empty());
-
+    fn an_unchanged_body_is_marked_and_open_work_keeps_the_call_open() {
         let mut cl = Reply::new();
         wire::body_unchanged(&mut cl).unwrap();
         let cl_rec = Records::new(cl.as_bytes()).next().unwrap().unwrap();

@@ -18,7 +18,7 @@ fn len32(n: usize) -> Result<u32, Fail> {
 
 /// Answer the client locally: RESPOND, its content type, one BODY, END.
 pub(crate) fn respond(
-    out: &mut Out<'_>,
+    out: &mut impl Writer,
     status: u32,
     content_type: &str,
     body: &[u8],
@@ -35,7 +35,7 @@ pub(crate) fn respond(
 /// Answer the client in `piece(FROM_UPSTREAM)` when the response body is byte-identical
 /// to the upstream response body slice handed to this `piece` call.
 pub(crate) fn respond_unchanged(
-    out: &mut Out<'_>,
+    out: &mut impl Writer,
     status: u32,
     content_type: &str,
 ) -> Result<(), Fail> {
@@ -73,7 +73,7 @@ pub(crate) fn split_head_body(flags: u32, bytes: &[u8]) -> Result<(&[u8], &[u8])
 
 /// Answer one line of the line carrier: the body alone (core writes it as one line); nothing for a
 /// notification.
-pub(crate) fn respond_line(out: &mut Out<'_>, body: &[u8]) -> Result<(), Fail> {
+pub(crate) fn respond_line(out: &mut impl Writer, body: &[u8]) -> Result<(), Fail> {
     out.put_pod(
         tag::RESPOND,
         &Respond {
@@ -89,7 +89,7 @@ pub(crate) fn respond_line(out: &mut Out<'_>, body: &[u8]) -> Result<(), Fail> {
 }
 
 /// FORWARD with the want that names the member the call is for.
-pub(crate) fn forward(out: &mut Out<'_>, member: &str, stream: bool) -> Result<(), Fail> {
+pub(crate) fn forward(out: &mut impl Writer, member: &str, stream: bool) -> Result<(), Fail> {
     out.put_pod(
         tag::FORWARD,
         &Forward {
@@ -117,7 +117,7 @@ pub(crate) fn call_ledger(out: &mut impl Writer, bytes: u64) -> Result<(), Fail>
 
 /// One AUDIT row: action, then the resource it was done to.
 pub(crate) fn audit(
-    out: &mut Out<'_>,
+    out: &mut impl Writer,
     buf: &mut Vec<u8>,
     verdict: u32,
     action: &str,
@@ -162,7 +162,7 @@ pub(crate) fn entitle(out: &mut impl Writer, check: u32, grant: &str) -> Result<
 
 /// JUDGE one destination under `class` (the default egress class) and `flags`.
 pub(crate) fn judge(
-    out: &mut Out<'_>,
+    out: &mut impl Writer,
     check: u32,
     class: u32,
     flags: u32,
@@ -183,7 +183,7 @@ pub(crate) fn judge(
 
 /// Judge the observed digest, or consult the last sighting for an ordinary admission.
 pub(crate) fn trust_serves(
-    out: &mut Out<'_>,
+    out: &mut impl Writer,
     check: u32,
     party: &str,
     item: &str,
@@ -206,7 +206,7 @@ pub(crate) fn trust_serves(
 /// HANDLE: the session id this request acts on (core's anonymous caller reference: an anonymous
 /// caller's session records are reached only by presenting it; nothing for a verified caller).
 /// Stated before the session's first caller-scoped intent.
-pub(crate) fn handle(out: &mut Out<'_>, id: &str) -> Result<(), Fail> {
+pub(crate) fn handle(out: &mut impl Writer, id: &str) -> Result<(), Fail> {
     out.put_text(tag::HANDLE, id)?;
     Ok(())
 }
@@ -243,7 +243,7 @@ pub(crate) fn lookup_value_named<'a>(
 }
 
 /// LOOKUP of one record key in the caller's scope.
-pub(crate) fn lookup_caller(out: &mut Out<'_>, key: &str) -> Result<(), Fail> {
+pub(crate) fn lookup_caller(out: &mut impl Writer, key: &str) -> Result<(), Fail> {
     out.put_pod_tail(
         tag::LOOKUP,
         &LookupRec {
@@ -257,7 +257,7 @@ pub(crate) fn lookup_caller(out: &mut Out<'_>, key: &str) -> Result<(), Fail> {
 
 /// STORE of one record in the caller's scope, expiring after `ttl_s`.
 pub(crate) fn store_caller(
-    out: &mut Out<'_>,
+    out: &mut impl Writer,
     buf: &mut Vec<u8>,
     key: &str,
     value: &[u8],
@@ -323,7 +323,7 @@ pub(crate) fn commit_redeem(
 
 /// LOOKUP of every record under `prefix` in the caller's scope, at most `limit` of them.
 pub(crate) fn lookup_prefix_caller(
-    out: &mut Out<'_>,
+    out: &mut impl Writer,
     prefix: &str,
     limit: u32,
 ) -> Result<(), Fail> {
@@ -346,7 +346,7 @@ pub(crate) fn wake_at(out: &mut impl Writer, mono_ns: u64) -> Result<(), Fail> {
 
 /// DETACH: the session outlives its client response for `ttl_s`, registered under `key` so a SIGNAL naming it
 /// reaches this session (in this process only).
-pub(crate) fn detach(out: &mut Out<'_>, ttl_s: u64, key: &str) -> Result<(), Fail> {
+pub(crate) fn detach(out: &mut impl Writer, ttl_s: u64, key: &str) -> Result<(), Fail> {
     out.put_pod_tail(
         tag::DETACH,
         &DetachRec {
@@ -360,7 +360,7 @@ pub(crate) fn detach(out: &mut Out<'_>, ttl_s: u64, key: &str) -> Result<(), Fai
 }
 
 /// TRUST(TRUST_STATE) for one party: the trust book's verdict and per-tool state, for the admin views.
-pub(crate) fn trust_state(out: &mut Out<'_>, check: u32, party: &str) -> Result<(), Fail> {
+pub(crate) fn trust_state(out: &mut impl Writer, check: u32, party: &str) -> Result<(), Fail> {
     let mut tail = Reply::new();
     tail.put_text(tag::TR_PARTY, party)?;
     out.put_pod_tail(
@@ -375,13 +375,13 @@ pub(crate) fn trust_state(out: &mut Out<'_>, check: u32, party: &str) -> Result<
 }
 
 /// FINISH: this session is over.
-pub(crate) fn finish(out: &mut Out<'_>) -> Result<(), Fail> {
+pub(crate) fn finish(out: &mut impl Writer) -> Result<(), Fail> {
     out.put(tag::FINISH, &[])?;
     Ok(())
 }
 
 /// UP_CUT: stop spending upstream.
-pub(crate) fn up_cut(out: &mut Out<'_>) -> Result<(), Fail> {
+pub(crate) fn up_cut(out: &mut impl Writer) -> Result<(), Fail> {
     out.put(tag::UP_CUT, &[])?;
     Ok(())
 }
@@ -393,7 +393,7 @@ pub(crate) fn emit(out: &mut impl Writer, carrier: u64, bytes: &[u8]) -> Result<
 }
 
 /// A text frame of a response stream: `data` as one server-sent event.
-pub(crate) fn respond_stream(out: &mut Out<'_>) -> Result<(), Fail> {
+pub(crate) fn respond_stream(out: &mut impl Writer) -> Result<(), Fail> {
     out.put_pod(
         tag::RESPOND,
         &Respond {
@@ -415,7 +415,7 @@ pub(crate) fn body(out: &mut impl Writer, bytes: &[u8]) -> Result<(), Fail> {
 /// SIGHT: this plane observed `party` offering `items` (name, SHA-256 digest of the definition it sent), the
 /// whole listing hashing to `catalogue`. The trust book records it; a drift from the approval quarantines.
 pub(crate) fn sight<'a>(
-    out: &mut Out<'_>,
+    out: &mut impl Writer,
     party: &str,
     catalogue: &[u8; 32],
     items: impl IntoIterator<Item = (&'a str, [u8; 32])>,
@@ -439,7 +439,7 @@ fn key_of<'b>(buf: &'b mut Vec<u8>, key: std::fmt::Arguments<'_>) -> Result<&'b 
 
 /// [`lookup_caller`] of a key built from parts, formatted into `buf`.
 pub(crate) fn lookup_caller_at(
-    out: &mut Out<'_>,
+    out: &mut impl Writer,
     buf: &mut Vec<u8>,
     key: std::fmt::Arguments<'_>,
 ) -> Result<(), Fail> {
@@ -457,7 +457,7 @@ pub(crate) fn lookup_caller_at(
 
 /// [`lookup_prefix_caller`] of a prefix built from parts, formatted into `buf`.
 pub(crate) fn lookup_prefix_caller_at(
-    out: &mut Out<'_>,
+    out: &mut impl Writer,
     buf: &mut Vec<u8>,
     prefix: std::fmt::Arguments<'_>,
     limit: u32,
@@ -476,7 +476,7 @@ pub(crate) fn lookup_prefix_caller_at(
 
 /// [`store_caller`] of a key built from parts: key and value formatted into `buf`, one record body.
 pub(crate) fn store_caller_at(
-    out: &mut Out<'_>,
+    out: &mut impl Writer,
     buf: &mut Vec<u8>,
     key: std::fmt::Arguments<'_>,
     value: &[u8],
@@ -495,7 +495,7 @@ pub(crate) fn store_caller_at(
 
 /// DELETE of one record key in the caller's scope, the key built from parts, formatted into `buf`.
 pub(crate) fn delete_caller_at(
-    out: &mut Out<'_>,
+    out: &mut impl Writer,
     buf: &mut Vec<u8>,
     key: std::fmt::Arguments<'_>,
 ) -> Result<(), Fail> {
@@ -513,7 +513,7 @@ pub(crate) fn delete_caller_at(
 
 /// LOOKUP of one record key shared by the whole instance, built from parts, formatted into `buf`.
 pub(crate) fn lookup_shared_at(
-    out: &mut Out<'_>,
+    out: &mut impl Writer,
     buf: &mut Vec<u8>,
     key: std::fmt::Arguments<'_>,
 ) -> Result<(), Fail> {
@@ -525,7 +525,7 @@ pub(crate) fn lookup_shared_at(
 /// STORE of one instance-wide record, expiring after `ttl_s`, its key built from parts: key and
 /// value formatted into `buf`, one record body.
 pub(crate) fn store_shared_at(
-    out: &mut Out<'_>,
+    out: &mut impl Writer,
     buf: &mut Vec<u8>,
     key: std::fmt::Arguments<'_>,
     value: &[u8],
@@ -544,7 +544,7 @@ pub(crate) fn store_shared_at(
 
 /// DELETE of one record key shared by the whole instance, built from parts, formatted into `buf`.
 pub(crate) fn delete_shared_at(
-    out: &mut Out<'_>,
+    out: &mut impl Writer,
     buf: &mut Vec<u8>,
     key: std::fmt::Arguments<'_>,
 ) -> Result<(), Fail> {

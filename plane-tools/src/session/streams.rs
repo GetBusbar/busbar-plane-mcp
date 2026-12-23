@@ -594,10 +594,11 @@ mod retention_tests {
     }
 
     fn awaiting() -> Retention {
-        let subs = sessions::Subs::of(&["file:///a"]);
-        let grants = BTreeMap::from([("file:///a".to_owned(), Some("fs".to_owned()))]);
+        let prefix = held::replay_prefix("s1", "n");
+        let key = format!("{prefix}{:020}", 1);
+        let rows = [(key.as_bytes(), b"\x01fs\nfile:///a".as_slice())];
         Retention::Awaiting {
-            resource: held::Resource::first(&subs, &grants).unwrap(),
+            resources: held::replayed(rows, &prefix, 0).into_values().collect(),
             stamp: Stamp {
                 number: 1,
                 deadline_ns: 100,
@@ -631,7 +632,3 @@ mod retention_tests {
         assert!(uncertain.saved.is_none());
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/heard_uri_tests.rs"]
-mod heard_uri_tests;

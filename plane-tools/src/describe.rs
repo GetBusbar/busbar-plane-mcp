@@ -39,7 +39,7 @@ pub(crate) const FACTS: u64 = plane::FB_PROBES
     | plane::FB_TRIP_ONLY
     | plane::FB_UPSTREAM_BINDING_FACTS;
 
-/// Interval in seconds for `admin(ADMIN_TICK)` driving line-carrier asks, subscriptions, and keepalives.
+/// How often core ticks the instance, in seconds. Timed line output is written by its own line session.
 pub(crate) const TICK_S: u64 = 1;
 
 /// Transport method bitmask values for `RouteRec.methods`.

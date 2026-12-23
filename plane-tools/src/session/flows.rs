@@ -178,7 +178,7 @@ impl Ses {
 
     pub(super) fn deliver(
         &mut self,
-        out: &mut Out<'_>,
+        out: &mut impl Writer,
         buf: &mut Vec<u8>,
         status: u32,
         body: &[u8],
@@ -198,7 +198,7 @@ impl Ses {
 
     pub(super) fn post(
         &mut self,
-        out: &mut Out<'_>,
+        out: &mut impl Writer,
         buf: &mut Vec<u8>,
         message: &[u8],
     ) -> Result<(), Fail> {
@@ -270,7 +270,7 @@ impl Call {
 
     pub(super) fn direct(
         &mut self,
-        out: &mut Out<'_>,
+        out: &mut impl Writer,
         status: u32,
         body: &[u8],
     ) -> Result<(), Fail> {

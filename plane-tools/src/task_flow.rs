@@ -37,7 +37,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use busbar_plugin_sdk::fail::Fail;
 use busbar_plugin_sdk::host::{Host, HostExt};
 use busbar_plugin_sdk::plane::{self, LookupHit};
-use busbar_plugin_sdk::records::{commit as outcome, Out};
+use busbar_plugin_sdk::records::{commit as outcome, Out, Writer};
 
 use crate::call::{self, AdmittedCall};
 use crate::raw::Raw;
@@ -282,7 +282,7 @@ fn start_unavailable(id: Raw) -> Refusal {
 }
 
 /// The notification a stopped runner sends its member's channel.
-pub(crate) const METHOD_CANCELLED: &str = "notifications/cancelled";
+const METHOD_CANCELLED: &str = "notifications/cancelled";
 
 /// [`METHOD_CANCELLED`] for the call the runner sent. Members in byte order.
 #[derive(serde::Serialize)]
@@ -408,7 +408,7 @@ fn answer_task(s: &mut Call, out: &mut Out<'_>, id: &Raw, task: &Task) -> Result
 
 /// A COMMIT of the operations `ops` writes, in the call's reused buffer `buf`.
 fn commit(
-    out: &mut Out<'_>,
+    out: &mut impl Writer,
     buf: &mut Vec<u8>,
     ops: impl FnOnce(&mut crate::commit_writer::CommitWriter<'_>) -> Result<(), Fail>,
 ) -> Result<(), Fail> {
@@ -420,14 +420,14 @@ fn commit(
 
 /// SETTLE the task this session runs. Acknowledge the already committed start or update while the
 /// terminal commit is in flight.
-pub(crate) fn end_task(s: &mut Call, out: &mut Out<'_>, end: &End) -> Result<(), Fail> {
+pub(crate) fn end_task(s: &mut Call, out: &mut impl Writer, end: &End) -> Result<(), Fail> {
     end_task_with_reply(s, out, end, None)
 }
 
 /// A connection refusal can carry a one-use address. Keep its reply in this invocation alone.
 pub(crate) fn end_task_with_reply(
     s: &mut Call,
-    out: &mut Out<'_>,
+    out: &mut impl Writer,
     end: &End,
     on_applied: Option<Refusal>,
 ) -> Result<(), Fail> {
@@ -555,7 +555,7 @@ fn answered_by_stage(s: &mut Call, then: Then) {
 
 /// The caller's answer, if it has not been answered: the task's creation result, or the update's
 /// acknowledgement.
-fn respond_ack(s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
+fn respond_ack(s: &mut Call, out: &mut impl Writer) -> Result<(), Fail> {
     if s.responded {
         return Ok(());
     }
@@ -1505,7 +1505,7 @@ impl Mcp {
         self.stop_task_runner(s, out)
     }
 
-    fn stop_task_runner(&self, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
+    pub(crate) fn stop_task_runner(&self, s: &mut Call, out: &mut impl Writer) -> Result<(), Fail> {
         let Some(t) = s.task.as_mut() else {
             return Ok(());
         };

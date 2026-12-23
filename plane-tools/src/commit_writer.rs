@@ -8,7 +8,7 @@ use std::fmt::{self, Write as _};
 use busbar_plugin_sdk::fail::Fail;
 use busbar_plugin_sdk::plane::{tag, CommitRec};
 use busbar_plugin_sdk::records::{
-    commit, tag as generic, Out, RecDelRec, RecPredRec, RecPutRec, Reply, Writer,
+    commit, tag as generic, RecDelRec, RecPredRec, RecPutRec, Reply, Writer,
 };
 
 use crate::tool_tasks::Ops;
@@ -86,7 +86,7 @@ impl<'b> CommitWriter<'b> {
         self.tail.as_bytes()
     }
 
-    pub(crate) fn finish(&self, out: &mut Out<'_>, check: u32) -> Result<(), Fail> {
+    pub(crate) fn finish(&self, out: &mut impl Writer, check: u32) -> Result<(), Fail> {
         out.put_pod_tail(
             tag::COMMIT,
             &CommitRec { check, _r: 0 },
