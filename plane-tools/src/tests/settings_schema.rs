@@ -35,7 +35,10 @@ fn raw_registration_resource_is_reachable_and_bounded() {
         let mut registration = server();
         registration["resource"] = resource;
         assert!(accepts(&member, &registration));
-        assert!(accepts(&raw, &json!({"tools": {"example": registration}})));
+        assert!(accepts(
+            &raw,
+            &json!({"tools": {"format": 2, "servers": {"example": registration}}})
+        ));
     }
     for resource in [
         json!(""),
@@ -50,7 +53,10 @@ fn raw_registration_resource_is_reachable_and_bounded() {
         let mut registration = server();
         registration["resource"] = resource;
         assert!(!accepts(&member, &registration));
-        assert!(!accepts(&raw, &json!({"tools": {"example": registration}})));
+        assert!(!accepts(
+            &raw,
+            &json!({"tools": {"format": 2, "servers": {"example": registration}}})
+        ));
     }
     let mut unknown = server();
     unknown["unrecognized"] = json!(true);

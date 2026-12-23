@@ -91,11 +91,11 @@ fn a_stored_relayed_task_reads_back_and_its_park_is_written_again_unchanged() {
     assert_eq!(remaining, ["w"]);
     assert_eq!(
         crate::codec::json(&task.detailed()),
-        br#"{"createdAt":"2023-11-14T22:13:20.000Z","inputRequests":{"w":{"method":"roots/list"}},"lastUpdatedAt":"2023-11-14T22:13:20.000Z","pollIntervalMs":250,"status":"input_required","taskId":"t1","ttlMs":300000}"#
+        br#"{"createdAt":"2023-11-14T22:13:20.000Z","inputRequests":{"w":{"method":"roots/list"}},"lastUpdatedAt":"2023-11-14T22:13:20.000Z","pollIntervalMs":250,"status":"input_required","taskId":"t1","ttlMs":86400000}"#
     );
     assert_eq!(
         crate::codec::json(&task.created()),
-        br#"{"content":[],"createdAt":"2023-11-14T22:13:20.000Z","lastUpdatedAt":"2023-11-14T22:13:20.000Z","pollIntervalMs":250,"status":"input_required","taskId":"t1","ttlMs":300000}"#
+        br#"{"content":[],"createdAt":"2023-11-14T22:13:20.000Z","lastUpdatedAt":"2023-11-14T22:13:20.000Z","pollIntervalMs":250,"status":"input_required","taskId":"t1","ttlMs":86400000}"#
     );
 }
 

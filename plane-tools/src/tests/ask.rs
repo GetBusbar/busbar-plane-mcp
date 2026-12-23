@@ -638,10 +638,7 @@ fn a_minted_state_is_the_stored_records_bytes() {
 #[test]
 fn each_successor_requires_its_issued_keys_and_retains_the_accepted_epoch() {
     let rounds = [
-        round(&[
-            ("approval", crate::tools_config::ASK_ELICITATION),
-            ("locations", crate::tools_config::ASK_ROOTS),
-        ]),
+        round(&[("approval", crate::tools_config::ASK_ELICITATION)]),
         round(&[("workspace", crate::tools_config::ASK_ROOTS)]),
         round(&[("confirmation", crate::tools_config::ASK_ELICITATION)]),
     ];
@@ -673,6 +670,7 @@ fn each_successor_requires_its_issued_keys_and_retains_the_accepted_epoch() {
     );
     assert_eq!(initial.roots_epoch, None);
 
+    // `locations` was never asked for, so it is not carried on.
     let submitted = Raw::of(&json!({"approval": true, "locations": []}));
     let retry = Retry {
         state: Some(&first),
