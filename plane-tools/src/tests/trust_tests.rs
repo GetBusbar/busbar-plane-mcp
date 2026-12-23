@@ -695,7 +695,7 @@ fn an_unapproved_extra_tool_quarantines_the_state_and_not_the_approved_tools() {
     let health: Value = busbar_plugin_sdk::json::parse(&health_view("fs", &extra, &items)).unwrap();
     assert_ne!(health["state"], "approved", "{health}");
     assert_eq!(health["serving"], true, "{health}");
-    let failed = Sighting::Failed("down".into());
+    let failed = Sighting::<Observation>::Failed("down".into());
     let health: Value =
         busbar_plugin_sdk::json::parse(&health_view("fs", &failed, &items)).unwrap();
     assert_eq!(health["serving"], false, "{health}");

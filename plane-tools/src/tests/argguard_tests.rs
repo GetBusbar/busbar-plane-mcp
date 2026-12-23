@@ -80,12 +80,25 @@ fn an_already_visited_schema_at_the_depth_limit_is_complete() {
 
 #[test]
 fn argument_preflight_charges_decoded_keys_before_their_values() {
-    let mut nodes = super::MAX_INSPECTION_WORK - 3;
+    let weigh = |nodes| {
+        let mut written = super::Written {
+            nodes,
+            ..Default::default()
+        };
+        let result = super::weigh_written(br#"{"\u0061":0,"b":1}"#, 0, &mut written);
+        (result, written.nodes, written.keys)
+    };
     assert_eq!(
-        super::weigh_written(br#"{"\u0061":0,"b":1}"#, 0, &mut nodes),
-        Err(ArgWhy::WorkExceeded)
+        weigh(0),
+        (Ok(()), 3, 4),
+        "an escaped key by its decoded length"
     );
-    assert_eq!(nodes, super::MAX_INSPECTION_WORK + 1);
+    let max = super::MAX_INSPECTION_WORK;
+    assert_eq!(
+        weigh(max - 1),
+        (Err(ArgWhy::WorkExceeded), max + 1, 2),
+        "nothing is read past the budget"
+    );
 }
 
 #[test]
