@@ -720,7 +720,7 @@ mod documented_block_tests {
 
     #[test]
     fn the_bag_and_block_audiences_must_agree() {
-        let conflict = settle(br#"{"format":2,"canonical_uri":"https://gateway.example.com/tools","resource":{"canonical_uri":"https://gateway.example.com/mcp"}}"#)
+        let conflict = settle(br#"{"format":2,"canonical_uri":"https://other.example.com/mcp","resource":{"canonical_uri":"https://gateway.example.com/mcp"}}"#)
             .expect_err("the audiences differ");
         assert!(conflict
             .text()
