@@ -543,10 +543,11 @@ impl Mcp {
         settled: Settled,
     ) -> Result<bool, Fail> {
         if settled == Settled::NoStore {
+            let id = ses_id(s);
             wire::store_caller_at(
                 out,
                 &mut s.scratch,
-                format_args!("{}", sessions::SessionKey(&ses_id(s))),
+                format_args!("{}", sessions::SessionKey(&id)),
                 &rec.encode(),
                 sessions::SESSION_TTL_S,
             )?;

@@ -356,10 +356,13 @@ fn removed<'a, 'k: 'a, I: Items<'k>, O: Offers>(
 pub fn drift<'k, O: Offers>(items: &impl Items<'k>, sighting: &Sighting<O>) -> Drift {
     let own = |names: &mut dyn Iterator<Item = &str>| names.map(String::from).collect();
     let standing = standing(items);
+    let added = own(&mut added(&standing, sighting));
+    let changed = own(&mut changed(items, &standing, sighting));
+    let removed = own(&mut removed(items, sighting));
     Drift {
-        added: own(&mut added(&standing, sighting)),
-        changed: own(&mut changed(items, &standing, sighting)),
-        removed: own(&mut removed(items, sighting)),
+        added,
+        changed,
+        removed,
     }
 }
 
