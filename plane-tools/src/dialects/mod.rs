@@ -26,6 +26,16 @@ revision!(r2024_11_05, false, false, false, false, false);
 revision!(r2025_06_18, false, true, true, false, false);
 revision!(r2025_11_25, false, true, true, true, true);
 revision!(r2026_07_28, true, true, true, false, true, {
+    use crate::ir::AskKind;
+
+    pub(crate) fn ask_kind(method: Option<&str>) -> AskKind {
+        match method {
+            Some("roots/list") => AskKind::Roots,
+            Some("elicitation/create") => AskKind::Elicitation,
+            _ => AskKind::Sampling,
+        }
+    }
+
     /// Authority facts are independent of parameter validation: an elicitation remains an
     /// elicitation even when its parameters are malformed. Never substitute another grant.
     pub(crate) fn input_required_kind(bytes: &[u8]) -> Option<AskKind> {

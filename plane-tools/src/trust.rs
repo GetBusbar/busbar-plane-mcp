@@ -366,12 +366,13 @@ pub fn drift<'k, O: Offers>(items: &impl Items<'k>, sighting: &Sighting<O>) -> D
     }
 }
 
-/// Precedence: failed contact (`Error`) > kernel demotion (`Quarantined`) > nothing serving (`Pending`) > drift (`Quarantined`) > `Approved`.
+#[cfg(test)]
 #[must_use]
 pub fn state<'k, O: Offers>(items: &impl Items<'k>, sighting: &Sighting<O>) -> State {
     state_of(items, &standing(items), sighting)
 }
 
+/// Precedence: failed contact (`Error`) > kernel demotion (`Quarantined`) > nothing serving (`Pending`) > drift (`Quarantined`) > `Approved`.
 fn state_of<'k, O: Offers>(
     items: &impl Items<'k>,
     standing: &Standing<'k>,

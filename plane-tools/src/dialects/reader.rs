@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 use crate::ir::{
-    AskKind, Completion, Content, ContentKind, Elicitation, ElicitationMode, Error, Extensions,
+    Completion, Content, ContentKind, Elicitation, ElicitationMode, Error, Extensions,
     Json, Resource, ResourceBody,
 };
 use std::borrow::Cow;
@@ -131,14 +131,6 @@ fn content_other<'a>(
         annotations: value.member("annotations"),
         extensions: extensions(value, known),
     })
-}
-
-pub(crate) fn ask_kind(method: Option<&str>) -> AskKind {
-    match method {
-        Some("roots/list") => AskKind::Roots,
-        Some("elicitation/create") => AskKind::Elicitation,
-        _ => AskKind::Sampling,
-    }
 }
 
 pub(crate) fn input_required(result: Json<'_>) -> bool {
