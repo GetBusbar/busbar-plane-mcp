@@ -41,7 +41,7 @@ use busbar_plugin_sdk::records::{commit as outcome, Out};
 
 use crate::call::{self, AdmittedCall};
 use crate::raw::Raw;
-use crate::session::{wait, Call, Channel, Stage};
+use crate::session::{wait, Call, Channel, Heartbeat, Stage};
 use crate::tool_arrival::{Disposition, Refusal};
 use crate::tool_ops::{method_row_for, OP_TASK_GET, OP_TASK_UPDATE};
 use crate::tool_tasks::{
@@ -250,12 +250,6 @@ impl TaskCall {
 
     pub(crate) fn publishing_park(&self) -> bool {
         matches!(self.then, Some(Then::Parked))
-    }
-
-    /// An older relay without an operator binding can continue only if there is no evidence of
-    /// earlier operator answers.
-    pub(crate) fn unbound_relay(&self) -> bool {
-        matches!(self.resume, Some(Resume::Relay(_))) && self.operator.is_none()
     }
 
     /// The body the client is owed.
@@ -479,6 +473,20 @@ fn drifted_park(s: &Call, admitted: &AdmittedCall) -> Option<call::Admission> {
         .copied()
         .unwrap_or_else(|| u64::from(plane::DISTRUST_UNKNOWN));
     call::drifted_refusal(&admitted.id, &admitted.entry, verdict)
+}
+
+/// Why a tool's own task rounds cannot be put to this caller: a round needs a capability the caller did
+/// not declare. Each round is a gate the operator wrote, so none is left out for want of one.
+fn undeclared_round(admitted: &AdmittedCall) -> Option<crate::ask::AskRefusal> {
+    (0u32..)
+        .zip(&admitted.entry.task_ask_caller)
+        .find_map(|(round, asks)| {
+            let required = crate::ask::undeclared_capabilities(asks, &admitted.capabilities);
+            required
+                .iter()
+                .any(Option::is_some)
+                .then_some(crate::ask::AskRefusal::NoDeclaredCapability { round, required })
+        })
 }
 
 /// PARK the task this session runs: the document's chunks, then the commit to `input_required` predicated on
@@ -961,9 +969,8 @@ impl Mcp {
                     binding.matches(entry, self.caller_ask_cap(&entry.server))
                         && (proven || !operator_roots_present(entry, &answers, arguments.as_ref()))
                 }),
-            // Old relay records can continue if nothing shows that the task already gathered
-            // operator answers. The sealed leg is checked as soon as it is read.
-            None => park.relay.is_some() && answers.as_bytes() == b"{}",
+            // Every park is written with its binding.
+            None => false,
         };
         if !matches {
             return reject_changed_operator_task(s, out);
@@ -1004,9 +1011,11 @@ impl Mcp {
             return Ok(());
         };
         // The continued call goes through the whole admission again.
-        s.params = Some(params);
+        s.set_params(Some(params));
         s.disposition = Some(Disposition::Request { row, id: rpc_id });
         s.reset_for_admission();
+        // The headers at hand are the `tasks/update` request's: the continued call mirrors its own.
+        self.mirror_params(s);
         self.gather(h, s, out)
     }
 
@@ -1035,11 +1044,21 @@ impl Mcp {
         };
         let now = wall_ms(s);
         let run = run_params(&admitted, s.params.as_ref());
+        if let Some(refusal) = undeclared_round(&admitted) {
+            let (refusal, line) = call::own_ask_refused(&admitted, &refusal);
+            self.record_line(out, &mut s.scratch, &line)?;
+            return s.refuse(out, &refusal);
+        }
         let first = tasks::next_round(
             tasks::task_ask_rounds(&admitted.entry.task_ask_caller, &admitted.capabilities),
             0,
             &Raw::from_written(b"{}"),
         );
+        if let Some((round, _)) = &first {
+            if self.refuse_past_ask_cap(s, &admitted, *round, out)? {
+                return Ok(());
+            }
+        }
         let meta = Meta {
             created_ms: now,
             digest: tasks::run_digest(&run),
@@ -1074,6 +1093,11 @@ impl Mcp {
             };
             roots = bound;
             let Some(bundle) = tasks::ParkBundle::encode(&park, None) else {
+                // Trying again cannot make the arguments fit, so this is no 503.
+                if let Some(size) = tasks::ParkBundle::oversized(&park) {
+                    let refusal = invalid(&admitted.id, tasks::not_kept("input request", size));
+                    return s.refuse(out, &refusal);
+                }
                 return s.refuse(out, &start_unavailable(admitted.id));
             };
             let Some(next) = local.parked(now, park, bundle) else {
@@ -1106,6 +1130,26 @@ impl Mcp {
         s.waiting |= wait::COMMIT;
         s.stage = Stage::TaskCommit;
         Ok(())
+    }
+
+    /// Refuse the call when `round` of a task's own asks is past `max_caller_ask_rounds`, which bounds what
+    /// busbar asks its caller inside a task as it does outside one. Returns whether it refused.
+    fn refuse_past_ask_cap(
+        &self,
+        s: &mut Call,
+        admitted: &AdmittedCall,
+        round: usize,
+        out: &mut Out<'_>,
+    ) -> Result<bool, Fail> {
+        let cap = self.caller_ask_cap(&admitted.entry.server);
+        if round < cap as usize {
+            return Ok(false);
+        }
+        let refusal = crate::ask::AskRefusal::RoundCapExceeded { cap };
+        let (refusal, line) = call::own_ask_refused(admitted, &refusal);
+        self.record_line(out, &mut s.scratch, &line)?;
+        s.refuse(out, &refusal)?;
+        Ok(true)
     }
 
     /// The start landed: a parked task is answered and the session ends; a running task's call goes out.
@@ -1232,6 +1276,10 @@ impl Mcp {
             let rounds =
                 tasks::task_ask_rounds(&admitted.entry.task_ask_caller, &admitted.capabilities);
             if let Some((round, asks)) = tasks::next_round(rounds, 0, answers) {
+                let binding = Arc::clone(binding);
+                if self.refuse_past_ask_cap(s, &admitted, round, out)? {
+                    return Ok(());
+                }
                 if let Some(call::Admission::Refused(refusal, line)) = drifted_park(s, &admitted) {
                     if let Some(line) = line {
                         self.record_line(out, &mut s.scratch, &line)?;
@@ -1242,7 +1290,7 @@ impl Mcp {
                     round,
                     &asks,
                     run_params(&admitted, s.params.as_ref()),
-                    Arc::clone(binding),
+                    binding,
                 );
                 let Ok(roots) = park.bind_inputs(&admitted, s.roots_epoch, || h.random::<8>().ok())
                 else {
@@ -1315,10 +1363,23 @@ impl Mcp {
                 };
                 end_task(s, out, &end)
             }
+            // State without a question asks for a retry, and a park has nothing to put to the caller.
+            call::Settled::Relay { result, .. }
+                if crate::checks::member(result.as_bytes(), "inputRequests")
+                    .is_none_or(crate::ask::read::is_empty_object) =>
+            {
+                self.usage(out, bytes_in)?;
+                let end = End::Failed(
+                    "the member asked for a retry without asking for input, which a task cannot relay"
+                        .into(),
+                );
+                end_task(s, out, &end)
+            }
             call::Settled::Relay { result, round } => match self
                 .relay_state(h, s, admitted, &result, round)
             {
                 Ok(state) => {
+                    self.usage(out, bytes_in)?;
                     let operator = s.task.as_ref().and_then(|t| t.operator.clone());
                     let mut params = run_params(admitted, s.params.as_ref());
                     if let Some(initial) = s.task.as_ref().and_then(|t| t.initial_inputs.as_ref()) {
@@ -1384,12 +1445,14 @@ impl Mcp {
         s.arm_runner(out, deadline)
     }
 
+    /// The renewal of the lease was answered. A conflict means the task was moved. A renewal the store
+    /// refused says nothing about the task: the lease held stands, so it is renewed again on the next tick.
     pub(crate) fn task_heartbeat(
         &self,
         h: &Host,
         s: &mut Call,
         out: &mut Out<'_>,
-        applied: bool,
+        beat: Heartbeat,
     ) -> Result<(), Fail> {
         let Some(t) = s.task.as_mut() else {
             return Ok(());
@@ -1401,8 +1464,10 @@ impl Mcp {
             return Ok(());
         }
         let now = h.mono_ns();
-        if applied && now < t.lease_until_ns {
-            t.lease_from(sent);
+        if beat != Heartbeat::Moved && now < t.lease_until_ns {
+            if beat == Heartbeat::Renewed {
+                t.lease_from(sent);
+            }
             return s.arm_runner(out, now.saturating_add(RUNNER_TICK_NS));
         }
         self.stop_task_runner(s, out)

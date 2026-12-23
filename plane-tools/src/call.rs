@@ -1791,6 +1791,10 @@ impl ProgressRelay {
                 // The caller owns the token. Only progress facts and metadata cross the relay.
                 progress.token = Identifier::from_json(Json::read(caller.as_bytes()).ok()?)?;
                 progress.extensions.clear();
+                if target == Revision::R2024_11_05 {
+                    // That revision has no `message`; the progress itself still crosses.
+                    progress.message = None;
+                }
             }
             Operation::Notification(Notification::Message(log_msg)) => {
                 let threshold = log_level?;
@@ -1876,11 +1880,21 @@ pub(crate) fn progress_frames_bounded<E>(
     stream_frames_bounded(raw, relay, Some(caller), None, to, each)
 }
 
-pub(crate) fn first_sse_data(block: &[u8]) -> Option<Cow<'_, str>> {
-    (block.len() <= PROGRESS_FRAME_MAX)
-        .then(|| std::str::from_utf8(block).ok())
-        .flatten()
+/// The message one complete event carries, whatever its size: a request or an answer is judged by
+/// its reader, never skipped here.
+pub(crate) fn sse_data(block: &[u8]) -> Option<Cow<'_, str>> {
+    std::str::from_utf8(block)
+        .ok()
         .and_then(|text| event_stream_events(text).next())
+}
+
+/// Whether `message` is the response to the request sent as `sent`.
+pub(crate) fn answers(message: &[u8], sent: &Raw) -> bool {
+    match wire::read_answer(message, sent) {
+        Ok(wire::Answer::Result(_)) => true,
+        Ok(wire::Answer::Error(error)) => wire::error_code(message, error).is_some(),
+        Err(_) => false,
+    }
 }
 
 /// Last SSE event ID and retry interval observed on an upstream `text/event-stream` response.
@@ -1890,22 +1904,26 @@ pub(crate) struct SseResumeMeta<'a> {
     pub(crate) retry_ms: Option<u64>,
 }
 
-/// Extract the last valid `id:` and `retry:` fields from raw SSE bytes (WHATWG EventSource rules).
-/// A line ends at CR, LF or CRLF; a last line the connection cut short is not read.
+/// The last event ID and `retry:` field of raw SSE bytes (WHATWG EventSource rules). A line ends at
+/// CR, LF or CRLF; a last line the connection cut short is not read. An `id:` counts once its event's
+/// blank line arrived: an event the connection cut short was never delivered, and resuming after it
+/// would lose it.
 #[must_use]
 pub(crate) fn sse_resume_meta(raw: &[u8]) -> SseResumeMeta<'_> {
     const MAX_ID_BYTES: usize = 1024;
     let mut meta = SseResumeMeta::default();
-    let end = raw
-        .iter()
-        .rposition(|b| matches!(b, b'\r' | b'\n'))
-        .map_or(0, |at| at + 1);
-    for line in raw[..end].split(|b| matches!(b, b'\r' | b'\n')) {
-        if let Some(rest) = line.strip_prefix(b"id:") {
+    let mut pending = None;
+    let mut left = raw;
+    while let Some(at) = left.iter().position(|b| matches!(b, b'\r' | b'\n')) {
+        let (line, ending) = left.split_at(at);
+        left = &ending[if ending.starts_with(b"\r\n") { 2 } else { 1 }..];
+        if line.is_empty() {
+            meta.last_event_id = pending.take().or(meta.last_event_id);
+        } else if let Some(rest) = line.strip_prefix(b"id:") {
             let val = rest.strip_prefix(b" ").unwrap_or(rest);
             if !val.is_empty() && val.len() <= MAX_ID_BYTES && !val.contains(&0) {
                 if let Ok(text) = std::str::from_utf8(val) {
-                    meta.last_event_id = Some(text);
+                    pending = Some(text);
                 }
             }
         } else if let Some(rest) = line.strip_prefix(b"retry:") {
@@ -2294,12 +2312,7 @@ fn answering_event<'t>(text: &'t str, sent_id: &impl Serialize) -> Option<Cow<'t
     let mut last: Option<Cow<'t, str>> = None;
     let sent = Raw::of(sent_id);
     for event in event_stream_events(text) {
-        let bytes = event.as_bytes();
-        let correlated = match wire::read_answer(bytes, &sent) {
-            Ok(wire::Answer::Result(_)) => true,
-            Ok(wire::Answer::Error(error)) => wire::error_code(bytes, error).is_some(),
-            Err(_) => false,
-        };
+        let correlated = answers(event.as_bytes(), &sent);
         if correlated {
             answering = Some(event);
             last = None;
@@ -2396,19 +2409,34 @@ fn judge_ask(
         });
     }
     let grants = def.map(|d| d.grants).unwrap_or_default();
-    let requests = member(payload.as_bytes(), "inputRequests")
-        .and_then(|requests| busbar_plugin_sdk::spans::members(requests, 0).map(|o| (requests, o)))
-        .ok_or_else(|| AskRefusal::Malformed {
-            server: server(),
-            reason: Cow::Borrowed("inputRequests is not an object"),
-        })?;
-    let (bytes, requests) = &requests;
+    let malformed = |reason: &'static str| AskRefusal::Malformed {
+        server: server(),
+        reason: Cow::Borrowed(reason),
+    };
+    // A result must carry one of the two. State alone asks for a retry and for no input.
+    let listed = match member(payload.as_bytes(), "inputRequests") {
+        Some(bytes) => {
+            let requests = busbar_plugin_sdk::spans::members(bytes, 0)
+                .ok_or_else(|| malformed("inputRequests is not an object"))?;
+            Some((bytes, requests))
+        }
+        None if text_member(payload.as_bytes(), "requestState").is_some() => None,
+        None => {
+            return Err(malformed(
+                "it carries neither inputRequests nor a requestState string",
+            ))
+        }
+    };
+    let (bytes, requests): (&[u8], &[busbar_plugin_sdk::spans::Member]) = match &listed {
+        Some((bytes, object)) => (*bytes, object.members.as_slice()),
+        None => (&[], &[]),
+    };
     let method_of = |at: &busbar_plugin_sdk::spans::Member| {
         bytes
             .get(at.value_start..at.value_end)
             .and_then(|request| text_member(request, "method"))
     };
-    for request in &requests.members {
+    for request in requests {
         if !matches!(
             method_of(request).as_deref(),
             Some(
@@ -2417,18 +2445,14 @@ fn judge_ask(
                     | crate::tools_config::ASK_SAMPLING
             )
         ) {
-            let refusal = AskRefusal::Malformed {
-                server: server(),
-                reason: Cow::Borrowed("inputRequests contains an unrecognized method"),
-            };
-            return Err(refusal);
+            return Err(malformed("inputRequests contains an unrecognized method"));
         }
     }
     if let Some(denied) = requests
-        .members
         .iter()
         .map(|request| wire::ServerAsk::of_method(method_of(request).as_deref()))
-        .chain(std::iter::once(kind))
+        // The strongest kind stands for the whole ask, where there is one.
+        .chain((!requests.is_empty()).then_some(kind))
         .find(|k| !grants.allows(*k))
     {
         let refusal = AskRefusal::Ungranted {
@@ -2442,7 +2466,6 @@ fn judge_ask(
         &admitted.entry.server,
         &def.map(|d| d.sampling_bounds).unwrap_or_default(),
         requests
-            .members
             .iter()
             .filter_map(|request| bytes.get(request.value_start..request.value_end)),
     )?;
@@ -2663,6 +2686,44 @@ impl CallLine {
     pub(crate) fn connect_required(entry: &ToolEntry) -> Self {
         Self::resolved(entry, vocab::OUTCOME_REFUSED, REASON_CONNECT_REQUIRED)
     }
+
+    /// A call the member answered with an ask, relayed to the caller: this request's own dispatch.
+    pub(crate) fn relayed_ask(entry: &ToolEntry) -> Self {
+        Self::resolved(entry, vocab::OUTCOME_DISPATCHED, "")
+    }
+
+    /// A call no member answered. `sent`: the call itself went out, so the tool may have run.
+    pub(crate) fn unanswered(entry: &ToolEntry, sent: bool) -> Self {
+        let outcome = if sent {
+            vocab::OUTCOME_DISPATCHED
+        } else {
+            vocab::OUTCOME_REFUSED
+        };
+        Self::resolved(entry, outcome, vocab::REASON_UPSTREAM_FAILED)
+    }
+
+    /// The caller's answer to busbar's own ask, refused.
+    pub(crate) fn ask_rejected(entry: &ToolEntry, refusal: &crate::ask::AskRefusal) -> Self {
+        Self::resolved(entry, vocab::OUTCOME_REFUSED, refusal.audit_reason()).asking(false)
+    }
+
+    /// This line of an ask that was to be put to the caller, when it could not be.
+    pub(crate) fn ask_unpublished(mut self, reason: &'static str) -> Self {
+        self.outcome = vocab::OUTCOME_REFUSED;
+        self.reason = Reason(reason);
+        self.asking(false)
+    }
+}
+
+/// A call refused over busbar's own asks of its caller: the refusal and its call-log line.
+pub(crate) fn own_ask_refused(
+    admitted: &AdmittedCall,
+    refusal: &crate::ask::AskRefusal,
+) -> (Refusal, CallLine) {
+    (
+        refusal.refusal(&admitted.entry.namespaced, &admitted.id),
+        CallLine::ask_rejected(&admitted.entry, refusal),
+    )
 }
 
 /// A finished result: the terminal ask check, then the upstream's result relayed as it came

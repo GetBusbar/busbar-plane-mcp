@@ -23,6 +23,7 @@ const DEST_INTERNAL: u64 = plane::DEST_INTERNAL as u64;
 const DEST_METADATA: u64 = plane::DEST_METADATA as u64;
 const DEST_NO_HOST: u64 = plane::DEST_NO_HOST as u64;
 const DEST_OBFUSCATED: u64 = plane::DEST_OBFUSCATED as u64;
+const DEST_UNRESOLVABLE: u64 = plane::DEST_UNRESOLVABLE as u64;
 
 /// Host destination judge (`host[:port]` with bracketed IPv6); `None` fails closed.
 pub type Judge<'a> = dyn FnMut(&str) -> Option<u64> + 'a;
@@ -52,6 +53,8 @@ pub enum ArgWhy {
     /// Alternate IPv4 encoding (e.g. integer/hex/short-form) that resolvers expand.
     ObfuscatedHost(String),
     InternalHost(String),
+    /// The name has no address busbar can see, so nothing shows it is not an internal one.
+    Unresolvable(String),
     Refused(String, u64),
     /// Host provided no verdict (`dest.judge` unavailable or failed); fail closed.
     Unjudged(String),
@@ -85,9 +88,14 @@ impl std::fmt::Display for ArgWhy {
             ),
             ArgWhy::InternalHost(h) => write!(
                 f,
-                "`{h}` is an internal address; a host a tool argument names is never admitted to a \
-                 private, loopback or link-local address, whatever the deployment allows (only \
-                 operator-configured destinations may be private)"
+                "`{h}` is, or resolves to, an internal address; a host a tool argument names is \
+                 never admitted to a private, loopback or link-local address, whatever the \
+                 deployment allows (only operator-configured destinations may be private)"
+            ),
+            ArgWhy::Unresolvable(h) => write!(
+                f,
+                "`{h}` could not be resolved, so it could not be checked for an internal address, \
+                 and it is refused"
             ),
             ArgWhy::Refused(h, verdict) => write!(
                 f,
@@ -343,11 +351,29 @@ fn get(doc: &[u8], node: Node, key: &str) -> Option<Node> {
 /// References may search the entire schema, so their cost is included in the schema weight.
 const MAX_INSPECTION_WORK: usize = 1_000_000;
 
+/// Text bytes that cost as much as visiting one node: text is only ever scanned.
+const TEXT_PER_NODE: usize = 64;
+
+/// Argument text bytes read by one declared destination format for the cost of one node.
+const JUDGED_TEXT_PER_NODE: usize = 256;
+
 #[derive(Clone, Copy, Debug, Default)]
 struct Weight {
     nodes: usize,
+    /// Bytes of keys and strings, which a member lookup scans past.
+    text: usize,
     refs: usize,
     patterns: usize,
+    /// Declared destination formats, each of which reads a whole string argument.
+    formats: usize,
+}
+
+/// What an argument document costs to inspect.
+#[derive(Clone, Copy, Debug, Default)]
+struct Written {
+    nodes: usize,
+    text: usize,
+    keys: usize,
 }
 
 fn weigh(doc: &[u8]) -> Result<Weight, ArgWhy> {
@@ -356,8 +382,9 @@ fn weigh(doc: &[u8]) -> Result<Weight, ArgWhy> {
             return Err(ArgWhy::DepthExceeded);
         }
         let text_len = text(doc, node).map_or(0, |t| t.len());
-        w.nodes = w.nodes.saturating_add(1 + text_len);
-        if w.nodes > MAX_INSPECTION_WORK {
+        w.nodes = w.nodes.saturating_add(1);
+        w.text = w.text.saturating_add(text_len);
+        if w.nodes.saturating_add(w.text) > MAX_INSPECTION_WORK {
             return Err(ArgWhy::WorkExceeded);
         }
         let mut failed = None;
@@ -366,6 +393,8 @@ fn weigh(doc: &[u8]) -> Result<Weight, ArgWhy> {
                 .iter()
                 .filter(|key| get(doc, node, key).is_some())
                 .count();
+            let format = get(doc, node, "format").and_then(|span| text(doc, span));
+            w.formats += usize::from(format.is_some_and(|name| urlish_kind(&name).is_some()));
             if let Some(p) = get(doc, node, "patternProperties").filter(|p| is_object(doc, *p)) {
                 each_member(doc, p, |key, _| {
                     w.patterns = w.patterns.saturating_add(key.len());
@@ -375,12 +404,8 @@ fn weigh(doc: &[u8]) -> Result<Weight, ArgWhy> {
                 if failed.is_some() {
                     return;
                 }
-                w.nodes = w.nodes.saturating_add(key.len());
-                failed = if w.nodes > MAX_INSPECTION_WORK {
-                    Some(ArgWhy::WorkExceeded)
-                } else {
-                    weight(doc, child, depth + 1, w).err()
-                };
+                w.text = w.text.saturating_add(key.len());
+                failed = weight(doc, child, depth + 1, w).err();
             });
         } else {
             each_element(doc, node, |child| {
@@ -396,7 +421,7 @@ fn weigh(doc: &[u8]) -> Result<Weight, ArgWhy> {
     Ok(w)
 }
 
-fn weigh_written(value: &[u8], depth: usize, nodes: &mut usize) -> Result<(), ArgWhy> {
+fn weigh_written(value: &[u8], depth: usize, w: &mut Written) -> Result<(), ArgWhy> {
     if depth > MAX_VALUE_DEPTH {
         return Err(ArgWhy::DepthExceeded);
     }
@@ -405,8 +430,9 @@ fn weigh_written(value: &[u8], depth: usize, nodes: &mut usize) -> Result<(), Ar
     } else {
         0
     };
-    *nodes = nodes.saturating_add(1 + text);
-    if *nodes > MAX_INSPECTION_WORK {
+    w.nodes = w.nodes.saturating_add(1);
+    w.text = w.text.saturating_add(text);
+    if w.nodes > MAX_INSPECTION_WORK {
         return Err(ArgWhy::WorkExceeded);
     }
     match value.first() {
@@ -421,19 +447,15 @@ fn weigh_written(value: &[u8], depth: usize, nodes: &mut usize) -> Result<(), Ar
                     result = Err(ArgWhy::WorkExceeded);
                     return;
                 };
-                *nodes = nodes.saturating_add(key.len());
-                result = if *nodes > MAX_INSPECTION_WORK {
-                    Err(ArgWhy::WorkExceeded)
-                } else {
-                    weigh_written(member.value().of(value), depth + 1, nodes)
-                };
+                w.keys = w.keys.saturating_add(1 + key.len());
+                result = weigh_written(member.value().of(value), depth + 1, w);
             })
             .ok_or(ArgWhy::WorkExceeded)?;
             result?;
         }
         Some(b'[') => {
             for child in elements(value).into_iter().flatten() {
-                weigh_written(child, depth + 1, nodes)?;
+                weigh_written(child, depth + 1, w)?;
             }
         }
         _ => {}
@@ -441,14 +463,21 @@ fn weigh_written(value: &[u8], depth: usize, nodes: &mut usize) -> Result<(), Ar
     Ok(())
 }
 
+/// Schema nodes are visited once per argument node, patterns are run once per argument key, and
+/// argument text is only scanned: once by the walk and once by each declared destination format.
 fn inspection_budget(schema: Weight, arguments: &[u8]) -> Result<(), ArgWhy> {
-    let mut values = 0;
+    let mut values = Written::default();
     weigh_written(arguments, 0, &mut values)?;
-    let work = schema
+    let per_node = schema
         .nodes
-        .saturating_mul(schema.refs + 1)
-        .saturating_add(schema.patterns)
-        .saturating_mul(values);
+        .saturating_add(schema.text / TEXT_PER_NODE)
+        .saturating_mul(schema.refs + 1);
+    let text = values.text.saturating_add(values.keys);
+    let work = per_node
+        .saturating_mul(values.nodes)
+        .saturating_add(schema.patterns.saturating_mul(values.keys))
+        .saturating_add(text / TEXT_PER_NODE)
+        .saturating_add(schema.formats.saturating_mul(text / JUDGED_TEXT_PER_NODE));
     if work > MAX_INSPECTION_WORK {
         Err(ArgWhy::WorkExceeded)
     } else {
@@ -602,21 +631,81 @@ fn judge_string(
     if judge_declared(doc, nodes, trimmed, pointer, judge, scan)? {
         return Ok(());
     }
-    if starts_with_http(trimmed) {
+    if let Some(judged) = judge_undeclared(trimmed, judge) {
         scan.undeclared_judged += 1;
-        return judge_argument(Urlish::AbsoluteUrl, trimmed, judge)
-            .map_err(refused_at(pointer, None));
+        return judged.map_err(refused_at(pointer, None));
+    }
+    Ok(())
+}
+
+/// Judge a string no format declares, when some URL reader would take it for a URL; `None` is prose.
+fn judge_undeclared(s: &str, judge: &mut Judge<'_>) -> Option<Result<(), ArgWhy>> {
+    if starts_with_http(s) {
+        let url = opening_url(s).unwrap_or(s);
+        return Some(judge_argument(Urlish::AbsoluteUrl, url, judge));
     }
     if let Some(found) = whatwg_host(s) {
-        scan.undeclared_judged += 1;
-        return match found {
+        return Some(match found {
             Some(host) => judge_host(&host, judge)
                 .and_then(|()| judge_rfc_authority(&whatwg_cleaned(s), judge)),
             None => Err(ArgWhy::NoHost(excerpt(s))),
-        }
-        .map_err(refused_at(pointer, None));
+        });
     }
-    Ok(())
+    if !may_open_with_scheme(s) {
+        return None;
+    }
+    let cleaned = whatwg_cleaned(s);
+    let inner = nested_url(&cleaned)?;
+    // `inner` opens with a special scheme or an authority, so this does not nest again.
+    if starts_with_http(inner) {
+        let url = opening_url(inner).unwrap_or(inner);
+        return Some(judge_argument(Urlish::AbsoluteUrl, url, judge));
+    }
+    whatwg_host(inner).map(|found| match found {
+        Some(host) => judge_host(&host, judge).and_then(|()| judge_rfc_authority(inner, judge)),
+        None => Err(ArgWhy::NoHost(excerpt(s))),
+    })
+}
+
+/// The URL that opens a sentence, when the text after it cannot belong to its authority.
+///
+/// A host holds no whitespace, so `https://example.com is down` is prose for every URL reader and
+/// only its first word is a URL. Userinfo may hold whitespace: with an `@` in the authority the whole
+/// text is judged.
+fn opening_url(s: &str) -> Option<&str> {
+    let cleaned = whatwg_cleaned(s);
+    let (_, after) = cleaned.split_once("://")?;
+    let authority = after.split(['/', '\\', '?', '#']).next()?;
+    if authority.contains('@') || !authority.contains(char::is_whitespace) {
+        return None;
+    }
+    let word = s.split_whitespace().next()?;
+    Some(word.trim_end_matches([',', '.', ';', ':', '!', '?', ')', '\'', '"']))
+}
+
+fn scheme_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphabetic())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+/// The URL behind opaque scheme prefixes (`URL:http://h/`, `jar:http://h/x!/`): readers strip those
+/// prefixes and dial what follows.
+fn nested_url(cleaned: &str) -> Option<&str> {
+    let mut rest = cleaned;
+    let mut nested = false;
+    loop {
+        let (name, after) = rest.split_once(':')?;
+        if !scheme_name(name) {
+            return None;
+        }
+        if after.starts_with("//") || SPECIAL_SCHEMES.iter().any(|s| name.eq_ignore_ascii_case(s)) {
+            return nested.then_some(rest);
+        }
+        nested = true;
+        rest = after;
+    }
 }
 
 /// Judge all declared destination formats; property names require explicit formats.
@@ -718,12 +807,9 @@ fn special_scheme(cleaned: &str) -> Option<(&str, &str)> {
 }
 
 fn opens_with_authority(cleaned: &str) -> bool {
-    cleaned.split_once("://").is_some_and(|(scheme, _)| {
-        scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-            && scheme
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
-    })
+    cleaned
+        .split_once("://")
+        .is_some_and(|(scheme, _)| scheme_name(scheme))
 }
 
 enum FileHost {
@@ -815,6 +901,10 @@ fn judge_argument(kind: Urlish, value: &str, judge: &mut Judge<'_>) -> Result<()
             if opens_with_authority(&cleaned) || special_scheme(&cleaned).is_some() {
                 return judge_absolute(value, judge);
             }
+            // `URL:http://h/` names an http(s) host only to a reader that strips the prefix.
+            if nested_url(&cleaned).is_some() {
+                return Err(ArgWhy::Scheme(excerpt(value)));
+            }
 
             match reference_host(value) {
                 Some(Some(host)) => judge_host(&host, judge),
@@ -824,11 +914,16 @@ fn judge_argument(kind: Urlish, value: &str, judge: &mut Judge<'_>) -> Result<()
             judge_rfc_authority(&cleaned, judge)
         }
         Urlish::Host => {
-            if value.contains("://") || http_scheme(&whatwg_cleaned(value)) {
+            let cleaned = whatwg_cleaned(value);
+            // `ftp:/h/` is a URL to a WHATWG reader, not the host `ftp`.
+            if cleaned.contains("://")
+                || special_scheme(&cleaned).is_some()
+                || nested_url(&cleaned).is_some()
+            {
                 return judge_absolute(value, judge);
             }
             judge_host(value, judge)?;
-            joined(&["//", &*whatwg_cleaned(value)], |authority| {
+            joined(&["//", &*cleaned], |authority| {
                 judge_rfc_authority(authority, judge)
             })
         }
@@ -919,6 +1014,7 @@ fn ask(host: &str, dest: &str, judge: &mut Judge<'_>) -> Result<(), ArgWhy> {
         Some(DEST_OBFUSCATED) => Err(ArgWhy::ObfuscatedHost(host)),
         Some(DEST_INTERNAL) => Err(ArgWhy::InternalHost(host)),
         Some(DEST_NO_HOST) => Err(ArgWhy::NoHost(host)),
+        Some(DEST_UNRESOLVABLE) => Err(ArgWhy::Unresolvable(host)),
         Some(verdict) => Err(ArgWhy::Refused(host, verdict)),
         None => Err(ArgWhy::Unjudged(host)),
     }
@@ -1112,6 +1208,8 @@ struct SchemaReferences {
     dynamic: Vec<(String, Node)>,
     recursive: Vec<Node>,
     identifier_bytes: usize,
+    /// Schemas holding a reference whose target may lie under a member that is no schema keyword.
+    referring: Vec<Node>,
 }
 
 impl SchemaReferences {
@@ -1124,6 +1222,7 @@ impl SchemaReferences {
             dynamic: Vec::new(),
             recursive: Vec::new(),
             identifier_bytes: 0,
+            referring: Vec::new(),
         };
         let base = url::Url::parse("https://schema.invalid/__pinned__/")
             .map(std::sync::Arc::new)
@@ -1132,6 +1231,32 @@ impl SchemaReferences {
             .resources
             .insert(crate::cold::owned!("{}", base.as_str()), root);
         index.visit(doc, root, &base)?;
+        // A pointer may name a schema under any member (`#/components/schemas/A`). Such a target is
+        // read as a schema of the resource its pointer named, so its own references resolve too.
+        while let Some(node) = index.referring.pop() {
+            for key in REFERENCES {
+                let Some(spelled) = get(doc, node, key).and_then(|span| text(doc, span)) else {
+                    continue;
+                };
+                let Some(target) = index.resolve(doc, node, &spelled) else {
+                    continue;
+                };
+                if index.bases.contains_key(&target.start) {
+                    continue;
+                }
+                let Some(base) = index
+                    .bases
+                    .get(&node.start)
+                    .and_then(|base| schema_uri(base, &spelled))
+                    .map(without_fragment)
+                else {
+                    continue;
+                };
+                // A target that cannot be read as a schema stays unindexed: a reference inside it
+                // refuses the argument that reaches it, not every call of the tool.
+                let _ = index.visit(doc, target, &base);
+            }
+        }
         Ok(index)
     }
 
@@ -1236,6 +1361,9 @@ impl SchemaReferences {
         if get(doc, node, "$recursiveAnchor").is_some_and(|s| is_true(doc, s)) {
             self.recursive.push(node);
         }
+        if REFERENCES.iter().any(|key| get(doc, node, key).is_some()) {
+            self.referring.push(node);
+        }
         let mut failed = None;
         for key in [
             "$defs",
@@ -1316,6 +1444,11 @@ impl SchemaReferences {
         anchored.set_fragment(Some(fragment.as_ref()));
         self.anchors.get(anchored.as_str()).copied()
     }
+}
+
+fn without_fragment(mut address: url::Url) -> std::sync::Arc<url::Url> {
+    address.set_fragment(None);
+    std::sync::Arc::new(address)
 }
 
 /// Restrict WHATWG normalization to unambiguous URI spellings. The schema contract uses URI

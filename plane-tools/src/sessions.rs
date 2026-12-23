@@ -22,6 +22,15 @@ pub(crate) const MAILBOX_TTL_S: u64 = 300;
 /// Fallback poll interval for legacy stream mailboxes when another replica writes an answer.
 pub(crate) const POLL_NS: u64 = 1_000_000_000;
 pub(crate) const POLL_LIMIT: u32 = 16;
+/// The host's record value limit. A longer mailbox event is kept in parts.
+pub(crate) const RECORD_MAX: usize = 64 * 1024;
+/// One part of a mailbox event.
+pub(crate) const MAILBOX_PART: usize = 60 * 1024;
+/// The most parts one mailbox event is kept in (15 MiB).
+pub(crate) const MAILBOX_PARTS: u32 = 256;
+/// What a session record may hold when a caller adds to it: under [`RECORD_MAX`] by the room a
+/// newer writer's own fields may take.
+const SESSION_MAX: usize = RECORD_MAX - 1024;
 const LOG_LEVELS: &[&str] = &[
     "debug",
     "info",
@@ -87,6 +96,57 @@ impl std::fmt::Display for MailboxKey<'_> {
             self.id, self.now_ns, self.salt, self.seq
         )
     }
+}
+
+/// Where the parts of the mailbox event at a key are kept: apart from the mailbox, whose events are
+/// read a few at a time and must each be read whole.
+pub(crate) struct PartsPrefix<'a>(pub &'a MailboxKey<'a>);
+
+impl std::fmt::Display for PartsPrefix<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let key = self.0;
+        write!(
+            f,
+            "lp/{}/{:020}-{}-{:04}/",
+            key.id, key.now_ns, key.salt, key.seq
+        )
+    }
+}
+
+/// The [`PartsPrefix`] of the event kept at mailbox key `key`, as written.
+pub(crate) fn parts_prefix(key: &[u8]) -> Option<String> {
+    let rest = std::str::from_utf8(key).ok()?.strip_prefix("lg/")?;
+    Some(crate::cold::owned!("lp/{rest}/"))
+}
+
+/// What a mailbox record holds in place of an event kept in `count` parts: a NUL, which no event
+/// begins with, the count, and the event to send if they are not all there.
+pub(crate) fn parts_notice(count: usize, lost: &str) -> String {
+    crate::cold::owned!("\0{count}\n{lost}")
+}
+
+/// Read back [`parts_notice`]; `None` for an ordinary event.
+pub(crate) fn read_parts_notice(value: &[u8]) -> Option<(usize, &str)> {
+    let rest = std::str::from_utf8(value.strip_prefix(&[0])?).ok()?;
+    let (count, lost) = rest.split_once('\n')?;
+    Some((count.parse().ok()?, lost))
+}
+
+/// The event that takes the place of an answer the mailbox could not carry: an error under the same
+/// id, or nothing for a message that has none.
+pub(crate) fn undelivered(message: &[u8]) -> String {
+    let Some(id) = crate::codec::wire_json::read_raw(message, "/id") else {
+        return String::new();
+    };
+    let error = busbar_plugin_sdk::jsonrpc::error_bytes(
+        id,
+        crate::codec::CODE_INTERNAL,
+        "The answer is larger than this session's stream can carry.",
+        None,
+    );
+    message_event(&error, |event| {
+        crate::cold::owned!("{}", String::from_utf8_lossy(event))
+    })
 }
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
@@ -199,15 +259,6 @@ fn with_session_meta(message: &mut Raw, key: &'static str, value: &[u8]) {
     };
     root_map.insert(Cow::Borrowed("params"), Part::Object(params_map));
     *message = Raw::of(&Part::Object(root_map));
-}
-
-/// Populate `_meta` client capabilities from the session unless the request declared its own.
-pub(crate) fn with_session_caps(message: &mut Raw, caps: &crate::raw::Raw) {
-    with_session_meta(
-        message,
-        crate::codec::META_CLIENT_CAPABILITIES,
-        caps.as_bytes(),
-    );
 }
 
 /// Populate `_meta` log level from the session unless the request declared its own.
@@ -403,15 +454,13 @@ impl Subs {
         true
     }
 
-    pub(crate) fn first_where<T>(&self, mut found: impl FnMut(&str) -> Option<T>) -> Option<T> {
+    pub(crate) fn each(&self, mut told: impl FnMut(&str)) {
         let doc = self.0.as_slice();
-        let mut first = None;
         let _ = crate::codec::wire_json::each_element(doc, self.whole(), |span| {
-            if first.is_none() {
-                first = crate::codec::wire_json::text(doc, span).and_then(|uri| found(&uri));
+            if let Some(uri) = crate::codec::wire_json::text(doc, span) {
+                told(&uri);
             }
         });
-        first
     }
 
     #[cfg(test)]
@@ -966,17 +1015,31 @@ pub(crate) fn state_verb(
             if uri.len() > MAX_URI_BYTES {
                 return Err(invalid("`params.uri` is longer than this server keeps."));
             }
+            if rec.legacy && method == "resources/subscribe" {
+                return Err(Refusal {
+                    status: 200,
+                    id: Some(id.clone()),
+                    code: crate::codec::CODE_METHOD_NOT_FOUND,
+                    message: "A 2024-11-05 session's stream carries no resource updates, so its \
+                              `resources` capability declares no `subscribe`."
+                        .into(),
+                    data: None,
+                });
+            }
             let present = rec.subs.contains(&uri);
             if present == (method == "resources/subscribe") {
                 return Ok(&[]);
             }
             if !rec.subs.swap_remove(&uri) {
+                let full = "This session already holds the most subscriptions.";
                 if rec.subs.len() >= MAX_SUBSCRIPTIONS {
-                    return Err(invalid(
-                        "This session already holds the most subscriptions.",
-                    ));
+                    return Err(invalid(full));
                 }
                 rec.subs.push(&uri);
+                if rec.encode().len() > SESSION_MAX {
+                    rec.subs.swap_remove(&uri);
+                    return Err(invalid(full));
+                }
             }
             Ok(&["subs"])
         }

@@ -191,6 +191,12 @@ pub enum Reply {
     Failed(u64),
 }
 
+/// The number of the ask written as `line`.
+pub(crate) fn ask_number(line: &[u8]) -> Option<u64> {
+    let id = crate::codec::wire_json::at(line, "/id")?;
+    ask_of(&crate::codec::wire_json::raw_at(line, id)?)
+}
+
 fn ask_of(id: &Raw) -> Option<u64> {
     let bytes = id.as_bytes();
     let text =

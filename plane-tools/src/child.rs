@@ -55,6 +55,28 @@ pub(crate) fn react(
     }
 }
 
+/// busbar's reply to a request a member put on its `2024-11-05` stream; `None` for any other message.
+/// That link carries no caller's continuation, so an ask the member is granted is refused as well.
+pub(crate) fn link_reply(
+    message: &[u8],
+    member: &str,
+    def: Option<&McpServerDefCfg>,
+) -> Option<Vec<u8>> {
+    let grants = def.map(|d| d.grants).unwrap_or_default();
+    match peer::classify(message)? {
+        ServerMessage::Request { id, verb } => match verb.ask() {
+            Some(ask) if grants.allows(ask) => Some(peer::refused(
+                &id,
+                NO_OWNER,
+                "busbar puts no request of a 2024-11-05 event stream to a caller.",
+            )),
+            _ => peer::answer(&id, verb, &grants, member),
+        },
+        ServerMessage::UnknownRequest { id, method } => Some(peer::method_not_found(&id, &method)),
+        ServerMessage::Notification(_) | ServerMessage::UnknownNotification(_) => None,
+    }
+}
+
 /// Demux fallback reply when no tool call is in flight; empty if non-request or over 4 KiB.
 pub(crate) fn unowned(
     message: &crate::raw::Raw,

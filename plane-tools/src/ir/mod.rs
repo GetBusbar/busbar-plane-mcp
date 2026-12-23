@@ -205,21 +205,6 @@ pub enum AskKind {
     Sampling,
 }
 
-/// One named input request from an upstream result.
-#[derive(Debug)]
-pub struct Ask<'a> {
-    /// Correlation name within the result.
-    pub id: Cow<'a, str>,
-    /// Required privilege.
-    pub kind: AskKind,
-    /// Original method, preserving unknown asks for refusal by the caller.
-    pub method: Option<Cow<'a, str>>,
-    /// Method-specific application parameters.
-    pub parameters: Option<AskParameters<'a>>,
-    /// Open members.
-    pub extensions: Extensions<'a>,
-}
-
 /// Whether a result completes the operation or requires caller input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Completion {
@@ -227,25 +212,6 @@ pub enum Completion {
     Complete,
     /// Caller input required.
     InputRequired,
-}
-
-/// Typed result facts, with the original open members retained for lossless writing.
-#[derive(Debug)]
-pub struct ResultData<'a> {
-    /// Completion state.
-    pub completion: Completion,
-    /// Whether the source explicitly supplied the completion discriminator.
-    pub explicit_completion: bool,
-    /// Content, if this operation returns content.
-    pub content: Option<Vec<Content<'a>>>,
-    /// Application-defined structured output.
-    pub structured: Option<Json<'a>>,
-    /// Tool-level error flag.
-    pub is_error: Option<bool>,
-    /// Requests for caller input, if present.
-    pub asks: Option<Vec<Ask<'a>>>,
-    /// Remaining operation-specific fields and extension members.
-    pub extensions: Extensions<'a>,
 }
 
 /// A malformed or unrepresentable member; the path is in the source dialect's notation.
@@ -332,19 +298,6 @@ pub enum ElicitationMode<'a> {
         /// Required by the session URL elicitation protocol.
         id: Option<Cow<'a, str>>,
     },
-}
-
-/// Typed ask parameters. Unknown methods always require the strongest grant.
-#[derive(Debug)]
-pub enum AskParameters<'a> {
-    /// Roots have no protocol parameters, only open metadata.
-    Roots(Extensions<'a>),
-    /// A form or URL request.
-    Elicitation(Elicitation<'a>),
-    /// A model turn with optional tool definitions.
-    Sampling(Box<Sampling<'a>>),
-    /// Unknown asks are preserved for refusal, never assigned a weaker grant.
-    Unknown(Json<'a>),
 }
 
 /// Revision-neutral parameters for a tool invocation. Arguments belong to the application.

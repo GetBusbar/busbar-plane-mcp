@@ -466,8 +466,17 @@ fn permissions(value: &[u8]) -> Result<(), &'static str> {
     verdict
 }
 
+/// `_meta.ui.domain` is the embedding host's to define; its spelling is a bare host name
+/// (`a904794854a047f6.claudemcpcontent.com`) or an https origin.
 fn domain(value: &[u8]) -> Result<(), &'static str> {
     let domain = text(value).ok_or("UI domain must be a string")?;
+    if !domain.contains("://") {
+        let host_name = !domain.is_empty()
+            && domain
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':'));
+        return host_name.then_some(()).ok_or("Invalid UI domain");
+    }
     let parsed = url::Url::parse(&domain).map_err(|_| "Invalid UI domain")?;
     if parsed.scheme() != "https" || !exact_origin(&parsed) {
         return Err("Invalid UI domain");

@@ -495,12 +495,14 @@ pub(super) fn allows(caps: &Raw, request: &[u8]) -> bool {
 }
 
 pub(super) fn allows_result(caps: &Raw, result: &Raw) -> bool {
+    // State alone asks for nothing, so it needs no capability.
+    let state_only = result.text_at("/requestState").is_some();
     let Some(requests) = result.at("/inputRequests") else {
-        return false;
+        return state_only;
     };
     let bytes = requests.as_bytes();
     spans::members(bytes, 0).is_some_and(|object| {
-        !object.members.is_empty()
+        (state_only || !object.members.is_empty())
             && object.members.iter().all(|m| {
                 bytes
                     .get(m.value_start..m.value_end)

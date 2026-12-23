@@ -85,14 +85,51 @@ fn audience_of(block: &mut Value) -> Result<Option<String>, Fail> {
 }
 
 fn audience_in(map: &mut Map) -> Result<Option<String>, Fail> {
-    match map.remove("canonical_uri") {
-        None => Ok(None),
-        Some(uri) if uri.is_null() => Ok(None),
-        Some(uri) => uri
-            .as_str()
-            .map(|uri| Some(uri.trim().to_owned()))
-            .ok_or_else(|| config_error("mcp.canonical_uri must be a string")),
+    let Some(uri) = map.remove("canonical_uri").filter(|uri| !uri.is_null()) else {
+        return Ok(None);
+    };
+    let uri = uri
+        .as_str()
+        .ok_or_else(|| config_error("mcp.canonical_uri must be a string"))?
+        .trim();
+    check_audience(uri)?;
+    Ok(Some(uri.to_owned()))
+}
+
+/// The audience is compared for equality with a token's `aud`, so a value that cannot name this
+/// deployment's endpoint refuses boot instead of refusing every caller.
+fn check_audience(uri: &str) -> Result<(), Fail> {
+    use crate::tool_claims::DEFAULT_MOUNT;
+
+    if uri.is_empty() {
+        return Err(config_error("mcp.canonical_uri is required"));
     }
+    if !issuer(uri) {
+        return Err(config_error(format!(
+            "mcp.canonical_uri `{uri}` is not an absolute http(s) URI"
+        )));
+    }
+    if uri.contains(['?', '#']) {
+        return Err(config_error(format!(
+            "mcp.canonical_uri `{uri}` carries a query or fragment"
+        )));
+    }
+    let path = uri
+        .split_once("://")
+        .and_then(|(_, rest)| rest.find('/').map(|at| &rest[at..]))
+        .unwrap_or_default()
+        .trim_end_matches('/');
+    if path.is_empty() {
+        return Err(config_error(format!(
+            "mcp.canonical_uri `{uri}` has no path"
+        )));
+    }
+    if path != DEFAULT_MOUNT {
+        return Err(config_error(format!(
+            "mcp.canonical_uri `{uri}` names the path `{path}`, but the MCP endpoint is served only at `{DEFAULT_MOUNT}`"
+        )));
+    }
+    Ok(())
 }
 
 /// Bind `audience` onto each credentialed route, refusing conflicting existing values.
@@ -181,6 +218,55 @@ fn resource_of(block: Option<&Value>) -> Result<Resource, Fail> {
     })
 }
 
+/// Two written values of one key, padding around an issuer aside (settling trims it).
+fn same_facts(a: &Value, b: &Value) -> bool {
+    match (a.as_array(), b.as_array()) {
+        (Some(a), Some(b)) => {
+            a.len() == b.len()
+                && a.iter().zip(b.iter()).all(|(a, b)| {
+                    a.as_str().map(str::trim_ascii) == b.as_str().map(str::trim_ascii)
+                })
+        }
+        _ => a == b,
+    }
+}
+
+/// Read the top-level `mcp:` block, which core copies into the bag under its own name or as
+/// `endpoint` ([`crate::describe::ADOPTED_ROOTS`]), as `resource`. Returns whether one was written.
+fn lift_endpoint(top: &mut Map) -> Result<bool, Fail> {
+    let mut lifted = false;
+    for key in ["mcp", "endpoint"] {
+        let Some(block) = top.remove(key).filter(|block| !block.is_null()) else {
+            continue;
+        };
+        let block = into_object(block).ok_or_else(|| config_error("mcp: must be a mapping"))?;
+        if block.get("canonical_uri").is_none_or(Value::is_null) {
+            return Err(config_error("mcp.canonical_uri is required"));
+        }
+        let mut resource = match top.remove("resource").filter(|held| !held.is_null()) {
+            None => Map::new(),
+            Some(held) => {
+                into_object(held).ok_or_else(|| config_error("resource: must be a mapping"))?
+            }
+        };
+        for (name, value) in &block {
+            let name: &str = AsRef::<str>::as_ref(name);
+            if let Some(held) = resource.get(name) {
+                if !same_facts(held, value) {
+                    return Err(config_error(format!(
+                        "mcp.{name} and tools.resource.{name} differ; write the endpoint's facts once"
+                    )));
+                }
+                continue;
+            }
+            resource.insert(String::from(name), value.clone());
+        }
+        top.insert(String::from("resource"), Value::from(resource));
+        lifted = true;
+    }
+    Ok(lifted)
+}
+
 pub(crate) fn settle(bag: &[u8]) -> Result<Settled, Fail> {
     let trimmed = bag.trim_ascii();
     let mut top = if trimmed.is_empty() || trimmed == b"null" {
@@ -200,10 +286,19 @@ pub(crate) fn settle(bag: &[u8]) -> Result<Settled, Fail> {
             }
         }
     };
+    let lifted = lift_endpoint(&mut top)?;
     match top.get("format").map(Value::as_u64) {
         Some(format) => current(top, format),
-        // Empty bag (core may inject `public_url` before open) initializes an empty format-2 section.
-        None if top.iter().all(|(key, _)| AsRef::<str>::as_ref(key) == "public_url") => {
+        // A bag that registers nothing, apart from what core injects before open and an `mcp:` block,
+        // is an empty format-2 section.
+        None if top.iter().all(|(key, _)| {
+            match AsRef::<str>::as_ref(key) {
+                "public_url" | "caller_upstreams" => true,
+                "resource" => lifted,
+                _ => false,
+            }
+        }) =>
+        {
             top.insert(String::from("format"), Value::from(FORMAT));
             top.insert(String::from("servers"), json!({}));
             current(top, Some(FORMAT))

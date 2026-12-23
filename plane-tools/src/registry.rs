@@ -3,33 +3,9 @@
 
 //! The sole entry point from core into revision implementations.
 use crate::dialects::{r2024_11_05, r2025_06_18, r2025_11_25, r2026_07_28};
-use crate::ir::{AskKind, Error, Json, ResultData};
+use crate::ir::{AskKind, Error, Json};
 /// Revisions served by the registry.
 pub use crate::revision::Revision;
-
-/// Read result facts without copying application payloads.
-pub fn read_result(revision: Revision, body: &[u8]) -> Result<ResultData<'_>, Error> {
-    match revision {
-        Revision::R2024_11_05 => r2024_11_05::read_result(body),
-        Revision::R2025_06_18 => r2025_06_18::read_result(body),
-        Revision::R2025_11_25 => r2025_11_25::read_result(body),
-        Revision::R2026_07_28 => r2026_07_28::read_result(body),
-    }
-}
-
-/// Write a typed result, refusing fields this revision cannot express. No silent loss.
-pub fn write_result(
-    revision: Revision,
-    result: &ResultData<'_>,
-    out: &mut Vec<u8>,
-) -> Result<(), Error> {
-    match revision {
-        Revision::R2024_11_05 => r2024_11_05::write_result(result, out),
-        Revision::R2025_06_18 => r2025_06_18::write_result(result, out),
-        Revision::R2025_11_25 => r2025_11_25::write_result(result, out),
-        Revision::R2026_07_28 => r2026_07_28::write_result(result, out),
-    }
-}
 
 /// Grant is determined by method even when the payload is malformed.
 pub(crate) fn ask_kind(method: Option<&str>) -> AskKind {
@@ -71,20 +47,6 @@ pub fn read_tool_call(revision: Revision, body: &[u8]) -> Result<crate::ir::Tool
         Revision::R2025_06_18 => r2025_06_18::read_tool_call(body),
         Revision::R2025_11_25 => r2025_11_25::read_tool_call(body),
         Revision::R2026_07_28 => r2026_07_28::read_tool_call(body),
-    }
-}
-
-/// Write revision-neutral tool invocation parameters in the target revision.
-pub fn write_tool_call(
-    revision: Revision,
-    call: &crate::ir::ToolCall<'_>,
-    out: &mut Vec<u8>,
-) -> Result<(), Error> {
-    match revision {
-        Revision::R2024_11_05 => r2024_11_05::write_tool_call(call, out),
-        Revision::R2025_06_18 => r2025_06_18::write_tool_call(call, out),
-        Revision::R2025_11_25 => r2025_11_25::write_tool_call(call, out),
-        Revision::R2026_07_28 => r2026_07_28::write_tool_call(call, out),
     }
 }
 

@@ -154,10 +154,15 @@ pub fn stateless_outcome(status: u16, body: &[u8]) -> StepOutcome {
 
 /// The `initialize` request (id [`INITIALIZE_ID`]), sent to `url` with the credential `template`
 /// carries. `client_version` is the caller's own version string.
-fn advertised_capabilities(capabilities: Option<&[u8]>, buf: &mut Vec<u8>) {
+///
+/// The interactive capabilities are declared only where `asks` can reach the caller: a `2024-11-05`
+/// event stream has no way to put one, so busbar declares none there.
+fn advertised_capabilities(capabilities: Option<&[u8]>, asks: bool, buf: &mut Vec<u8>) {
     let profile = crate::apps::Profile::parse(capabilities).unwrap_or_default();
     let extensions = profile.extensions();
-    let caps_doc = capabilities.and_then(|raw| crate::ir::Json::read(raw).ok());
+    let caps_doc = capabilities
+        .filter(|_| asks)
+        .and_then(|raw| crate::ir::Json::read(raw).ok());
     buf.clear();
     buf.push(b'{');
     let mut first = true;
@@ -240,7 +245,7 @@ pub(crate) fn initialize_session_request(
         })
         .flatten()
         .map(|span| span.of(body));
-    advertised_capabilities(capabilities, &mut out.body);
+    advertised_capabilities(capabilities, asked != Revision::R2024_11_05, &mut out.body);
     let body = {
         let capabilities =
             crate::ir::Json::read(&out.body).map_err(|_| crate::ir::Error("capabilities"))?;
@@ -256,18 +261,20 @@ pub(crate) fn initialize_session_request(
     Ok(())
 }
 
+/// `logging/setLevel` under `id` (as written), which the session must not have seen before.
 pub(crate) fn logging_set_level_request(
     out: &mut OutboundRequest,
     template: &impl Template,
     url: &str,
-    revision: Revision,
-    session: Option<&str>,
+    (revision, session): (Revision, Option<&str>),
+    id: &[u8],
     level: crate::ir::Severity,
 ) {
     out.body.clear();
-    out.body.extend_from_slice(
-        br#"{"jsonrpc":"2.0","id":"busbar-log-0","method":"logging/setLevel","params":{"level":""#,
-    );
+    out.body.extend_from_slice(br#"{"jsonrpc":"2.0","id":"#);
+    out.body.extend_from_slice(id);
+    out.body
+        .extend_from_slice(br#","method":"logging/setLevel","params":{"level":""#);
     out.body.extend_from_slice(level.wire().as_bytes());
     out.body.extend_from_slice(br#""}}"#);
     let body = std::mem::take(&mut out.body);

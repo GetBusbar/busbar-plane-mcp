@@ -689,7 +689,8 @@ impl ToolsCfg {
         for (name, def) in &self.servers {
             let at = format!("`tools.{name}`");
             for (tool, allow) in &def.tools_allow {
-                if crate::apps::tool_meta(allow.meta.as_ref(), def.apps.allow_legacy_resource_meta)?
+                if crate::apps::tool_meta(allow.meta.as_ref(), def.apps.allow_legacy_resource_meta)
+                    .map_err(|e| format!("{at}: `tools_allow.{tool}.meta`: {e}"))?
                     .is_none()
                 {
                     continue;
@@ -700,7 +701,8 @@ impl ToolsCfg {
                     allow.input_schema.as_ref().unwrap_or(&json!({})),
                     allow.meta.as_ref(),
                     def.apps.allow_legacy_resource_meta,
-                )?;
+                )
+                .map_err(|e| format!("{at}: `tools_allow.{tool}`: {e}"))?;
                 if allow
                     .schema_hash
                     .as_deref()
@@ -806,24 +808,30 @@ fn validate_connection(
     Ok(())
 }
 
+/// The keys that describe a child process, refused on a registration reached over the network.
+fn refuse_child_keys(at: &str, def: &McpServerDefCfg) -> Result<(), String> {
+    for (key, present) in [
+        ("command:", def.command.is_some()),
+        ("args:", !def.args.is_empty()),
+        ("env:", !def.env.is_empty()),
+        ("cwd:", def.cwd.is_some()),
+    ] {
+        if present {
+            return Err(format!(
+                "{at}: `{key}` describes a child process to spawn, and this registration is \
+                 reached over the network. Set `transport: stdio` if busbar should launch this \
+                 server, or drop the key."
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Which endpoint keys this registration may carry: the two transports take disjoint halves of the
 /// grammar, and everything spawn-related is checked here at boot.
 fn validate_endpoint(at: &str, def: &McpServerDefCfg) -> Result<(), String> {
     if !def.transport.is_some_and(ServerTransport::spawns_child) {
-        for (key, present) in [
-            ("command:", def.command.is_some()),
-            ("args:", !def.args.is_empty()),
-            ("env:", !def.env.is_empty()),
-            ("cwd:", def.cwd.is_some()),
-        ] {
-            if present {
-                return Err(format!(
-                    "{at}: `{key}` describes a child process to spawn, and this registration is \
-                     reached over the network. Set `transport: stdio` if busbar should launch this \
-                     server, or drop the key."
-                ));
-            }
-        }
+        refuse_child_keys(at, def)?;
         if def.url.trim().is_empty() {
             return Err(format!("{at}: `url:` must name the MCP server's endpoint"));
         }
@@ -1032,9 +1040,12 @@ impl McpServerDefCfg {
     }
 }
 
-/// A configured-launch root is confined to a host-owned stdio program. The public material names
-/// only its path; the host privately enforces arguments, environment and explicit working directory.
-fn validate_local_program(at: &str, def: &McpServerDefCfg) -> Result<(), String> {
+/// The rules that need only the transport, the pin's mechanism and the child-process keys. Those stay
+/// in the plane's bag when core has consumed the connection, so they hold for every registration.
+fn validate_transport(at: &str, def: &McpServerDefCfg) -> Result<(), String> {
+    if !def.transport.is_some_and(ServerTransport::spawns_child) {
+        refuse_child_keys(at, def)?;
+    }
     if def.transport.is_some_and(ServerTransport::spawns_child)
         && matches!(
             def.pin.mechanism,
@@ -1043,11 +1054,19 @@ fn validate_local_program(at: &str, def: &McpServerDefCfg) -> Result<(), String>
     {
         return Err(format!("{at}: stdio has no TLS connection to authenticate `cert_spki` or `mtls`; use `local_program` with its actual host launch receipt, or explicitly `unpinned` without approval"));
     }
+    if def.pin.mechanism == McpPinMechanism::LocalProgram
+        && !def.transport.is_some_and(ServerTransport::spawns_child)
+    {
+        return Err(format!("{at}: `pin.mechanism: local_program` authenticates only a host-launched `transport: stdio` program"));
+    }
+    Ok(())
+}
+
+/// A configured-launch root is confined to a host-owned stdio program. The public material names
+/// only its path; the host privately enforces arguments, environment and explicit working directory.
+fn validate_local_program(at: &str, def: &McpServerDefCfg) -> Result<(), String> {
     if def.pin.mechanism != McpPinMechanism::LocalProgram {
         return Ok(());
-    }
-    if !def.transport.is_some_and(ServerTransport::spawns_child) {
-        return Err(format!("{at}: `pin.mechanism: local_program` authenticates only a host-launched `transport: stdio` program"));
     }
     let command = def.command.as_deref().unwrap_or_default();
     if command.contains('\0') || def.pin.key.as_deref() != Some(command) {
@@ -1117,10 +1136,31 @@ fn validate_tool_schema(schema: &Value) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Refuse an answer key a later round uses again: the answers of all rounds become the call's
+/// arguments under their keys, so one of the caller's two answers would be lost.
+fn refuse_repeated_answer_keys(
+    at: &str,
+    family: &str,
+    capability: &str,
+    rounds: &[AskRoundCfg],
+) -> Result<(), String> {
+    let mut keys = std::collections::BTreeSet::new();
+    for key in rounds.iter().flat_map(|round| round.keys()) {
+        if !keys.insert(key) {
+            return Err(format!(
+                "{at}: `{family}.{capability}.ask_caller` repeats answer key `{key}`; give each question a distinct key"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// THE VALUE-LEVEL RULES for one `tools:` entry, run at boot and by the admin write path alike.
 pub fn validate_server(name: &str, def: &McpServerDefCfg) -> Result<(), String> {
     let at = format!("`tools.{name}`");
-    def.apps.validate()?;
+    def.apps
+        .validate()
+        .map_err(|e| format!("{at}: `apps`: {e}"))?;
     if def.apps.enabled
         && (def.resources_allow.keys().any(|u| u.starts_with("ui://"))
             || def
@@ -1161,10 +1201,18 @@ pub fn validate_server(name: &str, def: &McpServerDefCfg) -> Result<(), String> 
             def.pin.mechanism.token()
         ));
     }
+    if def.pin.key.is_some() && def.pin.mechanism == McpPinMechanism::Unpinned {
+        return Err(format!(
+            "{at}: `pin.key:` is never verified under `pin.mechanism: unpinned`, so it reads as \
+             protection that does not exist. Pin the far end's key in `tls.pin_spki:` with \
+             `cert_spki`, or drop the key."
+        ));
+    }
 
     if !def.is_core_upstream() {
         validate_endpoint(&at, def)?;
     }
+    validate_transport(&at, def)?;
     if !def.is_core_upstream() {
         validate_local_program(&at, def)?;
     }
@@ -1204,7 +1252,8 @@ pub fn validate_server(name: &str, def: &McpServerDefCfg) -> Result<(), String> 
                 .map_err(|reason| format!("{at}: `tools_allow.{tool}.output_schema`: {reason}"))?;
         }
         if let Some(ui) =
-            crate::apps::tool_meta(allow.meta.as_ref(), def.apps.allow_legacy_resource_meta)?
+            crate::apps::tool_meta(allow.meta.as_ref(), def.apps.allow_legacy_resource_meta)
+                .map_err(|e| format!("{at}: `tools_allow.{tool}.meta`: {e}"))?
         {
             if !def.apps.enabled {
                 return Err(format!("{at}: UI metadata requires apps.enabled"));
@@ -1226,6 +1275,7 @@ pub fn validate_server(name: &str, def: &McpServerDefCfg) -> Result<(), String> 
         ] {
             refuse_unknown_ask_methods(&at, TOOL_APPROVALS_KEY, tool, field, rounds)?;
         }
+        refuse_repeated_answer_keys(&at, TOOL_APPROVALS_KEY, tool, &allow.ask_caller)?;
 
         if !allow.task_ask_caller.is_empty() && allow.task_support.is_none() {
             return Err(format!(
@@ -1293,6 +1343,7 @@ pub fn validate_server(name: &str, def: &McpServerDefCfg) -> Result<(), String> 
             "ask_caller",
             &allow.ask_caller,
         )?;
+        refuse_repeated_answer_keys(&at, "prompts_allow", prompt, &allow.ask_caller)?;
         validate_prompt(&at, prompt, allow)?;
     }
     for (uri, allow) in &def.resources_allow {

@@ -11,16 +11,27 @@ use busbar_plugin_sdk::host::{Host, HostExt};
 use busbar_plugin_sdk::json::Value;
 #[cfg(test)]
 crate::use_json_traits!(JsonValueTrait);
+use busbar_plugin_sdk::plane;
 use busbar_plugin_sdk::records::Out;
 
 use crate::adapt::{self, Lowered};
-use crate::carrier::{Carriers, Live};
+use crate::carrier::{Carriers, Live, Waited};
 use crate::line::{self, Era};
 use crate::raw::Raw;
 use crate::revision::Revision;
 use crate::session::Call;
 use crate::wire;
 use crate::Mcp;
+
+/// How often a line session looks whether its ask was answered.
+const ASK_POLL_NS: u64 = 1_000_000_000;
+
+/// A line session that stays to hand the caller its original result if the ask it put runs out.
+#[derive(Debug)]
+pub(crate) struct AskWait {
+    carrier: u64,
+    ask: u64,
+}
 
 #[must_use]
 pub(crate) fn one_line(body: &[u8]) -> Cow<'_, [u8]> {
@@ -95,8 +106,8 @@ impl Mcp {
             return match self.carriers.replied(carrier, reply, h.mono_ns()) {
                 Live::Nothing => self.line_answer(call, out, &[]),
                 Live::Ask(ask) => {
-                    wire::emit(out, carrier, &ask)?;
-                    self.line_answer(call, out, &[])
+                    Self::put_ask(h, call, out, &ask)?;
+                    Ok(true)
                 }
                 Live::Fallback(body) => self.line_answer(call, out, &body),
                 Live::Retry(retry, round) => {
@@ -154,6 +165,50 @@ impl Mcp {
         Ok(true)
     }
 
+    /// Write `ask` on the carrier and stay detached until it is answered or its time runs out.
+    fn put_ask(h: &Host, call: &mut Call, out: &mut Out<'_>, ask: &[u8]) -> Result<(), Fail> {
+        wire::emit(out, call.carrier, ask)?;
+        call.answer_later(out)?;
+        let Some(n) = line::ask_number(ask) else {
+            return Ok(());
+        };
+        wire::detach(out, line::ASK_TIMEOUT_NS / 1_000_000_000 + 5, "")?;
+        wire::wake_at(out, h.mono_ns().saturating_add(ASK_POLL_NS))?;
+        call.ask_wait = Some(AskWait {
+            carrier: call.carrier,
+            ask: n,
+        });
+        Ok(())
+    }
+
+    /// A piece of a line session that waits on its ask.
+    pub(crate) fn ask_wait_piece(
+        &self,
+        h: &Host,
+        s: &mut Call,
+        flags: u32,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        let Some(wait) = &s.ask_wait else {
+            return Ok(());
+        };
+        if flags & plane::P_CLIENT_GONE == 0 {
+            if flags & plane::P_TIMER == 0 {
+                return Ok(());
+            }
+            let now = h.mono_ns();
+            match self.carriers.waited(wait.carrier, wait.ask, now) {
+                Waited::Pending => return wire::wake_at(out, now.saturating_add(ASK_POLL_NS)),
+                Waited::Lapsed(fallback) => {
+                    wire::emit(out, wait.carrier, &s.as_line(&fallback, false))?;
+                }
+                Waited::Over => {}
+            }
+        }
+        s.ask_wait = None;
+        wire::finish(out)
+    }
+
     /// On a line carrier, emits the first `input_required` ask on the carrier instead of returning the body.
     pub(crate) fn answer_input_required(
         &self,
@@ -172,8 +227,7 @@ impl Mcp {
             if let (Some(original), true) = (original, answered) {
                 let held = (original, crate::raw::Raw::from_written(body), s.live_round);
                 if let Some(first) = self.carriers.liven(s.carrier, held, h.mono_ns()) {
-                    wire::emit(out, s.carrier, &first)?;
-                    return s.answer(out, 200, &[]);
+                    return Self::put_ask(h, s, out, &first);
                 }
             }
         }
