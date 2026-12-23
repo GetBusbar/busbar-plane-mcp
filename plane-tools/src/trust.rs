@@ -289,24 +289,37 @@ pub struct Drift {
     pub removed: Vec<String>,
 }
 
-fn held<'k>(items: &impl Items<'k>, name: &str) -> Option<KernelItem<'k>> {
-    items.items().filter(|i| i.item == name).last()
+/// The kernel's rows by name, read once per view: the upstream chooses how many names are looked up.
+type Standing<'k> = BTreeMap<&'k str, KernelItem<'k>>;
+
+/// If a name repeats, its last verdict governs.
+fn standing<'k>(items: &impl Items<'k>) -> Standing<'k> {
+    let mut standing = BTreeMap::new();
+    for item in items.items() {
+        standing.insert(item.item, item);
+    }
+    standing
 }
 
 fn offered<O: Offers>(sighting: &Sighting<O>) -> impl Iterator<Item = &str> {
     sighting.seen().into_iter().flat_map(Offers::names)
 }
 
-fn added<'a, 'k: 'a, I: Items<'k>, O: Offers>(
-    items: &'a I,
+fn added<'a, 'k: 'a, O: Offers>(
+    standing: &'a Standing<'k>,
     sighting: &'a Sighting<O>,
-) -> impl Iterator<Item = &'a str> + use<'a, 'k, I, O> {
-    offered(sighting).filter(|name| !held(items, name).is_some_and(|i| i.demoted() || i.serves()))
+) -> impl Iterator<Item = &'a str> + use<'a, 'k, O> {
+    offered(sighting).filter(move |name| {
+        !standing
+            .get(*name)
+            .is_some_and(|i| i.demoted() || i.serves())
+    })
 }
 
 /// Kernel demotions surface as `changed` even without a post-restart sighting.
 fn changed<'a, 'k: 'a, I: Items<'k>, O: Offers>(
     items: &'a I,
+    standing: &'a Standing<'k>,
     sighting: &'a Sighting<O>,
 ) -> impl Iterator<Item = &'a str> + use<'a, 'k, I, O> {
     let unsighted = sighting.seen().is_none();
@@ -314,7 +327,10 @@ fn changed<'a, 'k: 'a, I: Items<'k>, O: Offers>(
         .items()
         .filter(move |i| unsighted && i.demoted())
         .map(|i| i.item)
-        .chain(offered(sighting).filter(|name| held(items, name).is_some_and(|i| i.demoted())))
+        .chain(
+            offered(sighting)
+                .filter(move |name| standing.get(*name).is_some_and(KernelItem::demoted)),
+        )
 }
 
 fn removed<'a, 'k: 'a, I: Items<'k>, O: Offers>(
@@ -339,16 +355,29 @@ fn removed<'a, 'k: 'a, I: Items<'k>, O: Offers>(
 #[must_use]
 pub fn drift<'k, O: Offers>(items: &impl Items<'k>, sighting: &Sighting<O>) -> Drift {
     let own = |names: &mut dyn Iterator<Item = &str>| names.map(String::from).collect();
+    let standing = standing(items);
+    let added = own(&mut added(&standing, sighting));
+    let changed = own(&mut changed(items, &standing, sighting));
+    let removed = own(&mut removed(items, sighting));
     Drift {
-        added: own(&mut added(items, sighting)),
-        changed: own(&mut changed(items, sighting)),
-        removed: own(&mut removed(items, sighting)),
+        added,
+        changed,
+        removed,
     }
 }
 
-/// Precedence: failed contact (`Error`) > kernel demotion (`Quarantined`) > nothing serving (`Pending`) > drift (`Quarantined`) > `Approved`.
+#[cfg(test)]
 #[must_use]
 pub fn state<'k, O: Offers>(items: &impl Items<'k>, sighting: &Sighting<O>) -> State {
+    state_of(items, &standing(items), sighting)
+}
+
+/// Precedence: failed contact (`Error`) > kernel demotion (`Quarantined`) > nothing serving (`Pending`) > drift (`Quarantined`) > `Approved`.
+fn state_of<'k, O: Offers>(
+    items: &impl Items<'k>,
+    standing: &Standing<'k>,
+    sighting: &Sighting<O>,
+) -> State {
     if matches!(sighting, Sighting::Failed(_)) {
         return State::Error;
     }
@@ -358,8 +387,8 @@ pub fn state<'k, O: Offers>(items: &impl Items<'k>, sighting: &Sighting<O>) -> S
     if !items.items().any(|i| i.serves()) {
         return State::Pending;
     }
-    if added(items, sighting).next().is_none()
-        && changed(items, sighting).next().is_none()
+    if added(standing, sighting).next().is_none()
+        && changed(items, standing, sighting).next().is_none()
         && removed(items, sighting).next().is_none()
     {
         State::Approved
@@ -474,14 +503,15 @@ pub fn trust_view<'k, O: Offers>(
             approved_digest: None,
         });
     }
+    let standing = standing(items);
     crate::codec::json(&TrustView {
         name,
-        state: state(items, sighting).word(),
+        state: state_of(items, &standing, sighting).word(),
         pin_mechanism: def.pin.mechanism.token(),
 
         pin_changed: false,
-        added: Seq(|| added(items, sighting)),
-        changed: Seq(|| changed(items, sighting)),
+        added: Seq(|| added(&standing, sighting)),
+        changed: Seq(|| changed(items, &standing, sighting)),
         removed: Seq(|| removed(items, sighting)),
         observed_tools: observed(sighting),
         failure: failure(sighting),
@@ -489,19 +519,22 @@ pub fn trust_view<'k, O: Offers>(
     })
 }
 
+/// `serving` is whether any approved tool is served now. An unapproved extra tool makes the state
+/// `quarantined`, so somebody looks at it, but the kernel goes on serving the approved ones.
 #[must_use]
 pub fn health_view<'k, O: Offers>(
     name: &str,
     sighting: &Sighting<O>,
     items: &impl Items<'k>,
 ) -> Vec<u8> {
-    let derived = state(items, sighting);
+    let standing = standing(items);
+    let failure = failure(sighting);
     crate::codec::json(&HealthView {
         name,
-        state: derived.word(),
-        serving: derived == State::Approved,
+        state: state_of(items, &standing, sighting).word(),
+        serving: failure.is_none() && standing.values().any(KernelItem::serves),
         contacted: !matches!(sighting, Sighting::Never),
-        failure: failure(sighting),
+        failure,
         observed_tools: observed(sighting),
     })
 }

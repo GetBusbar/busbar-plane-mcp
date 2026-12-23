@@ -159,7 +159,8 @@ input request and receive the caller's answers in a subsequent `tools/call`.
 Malformed endpoint URIs, protocol headers and tool parameter-header annotations are refused before
 dispatch. The destination policy checks both tool arguments and URL-bearing replies to relayed
 asks. Schema references must resolve inside the registered schema; an exhausted inspection budget
-refuses the request rather than inspecting only part of it.
+refuses the request rather than inspecting only part of it. A host name in an argument is
+resolved and judged by its addresses, and a name that does not resolve is refused.
 
 Stdio servers must return a valid initialization result for a supported session revision or,
 after an initialization error, valid discovery advertising the supported modern revision before

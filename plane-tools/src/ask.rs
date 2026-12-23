@@ -589,11 +589,11 @@ pub enum AskDecision {
 /// Why the caller's side of the exchange was refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AskRefusal {
-    /// The caller declares none of the capabilities the round needs.
+    /// The caller does not declare every capability the round needs.
     NoDeclaredCapability {
         /// The round.
         round: u32,
-        /// The capabilities it needs (distinct, in the order the round names them).
+        /// The capabilities missing (distinct, in the order the round names them).
         required: [Option<&'static str>; 3],
     },
     /// The round cap was reached.
@@ -700,9 +700,9 @@ impl std::fmt::Display for Described<'_> {
             AskRefusal::NoDeclaredCapability { round, .. } => write!(
                 f,
                 "`{capability}` requires input from you before it runs, and your \
-                 `_meta.io.modelcontextprotocol/clientCapabilities` declares none of the \
-                 capabilities round {round} of that exchange needs. Declaring no capabilities does \
-                 not skip the operator's gate; it means the call cannot proceed."
+                 `_meta.io.modelcontextprotocol/clientCapabilities` does not declare every \
+                 capability round {round} of that exchange needs. Leaving a capability undeclared \
+                 does not skip the operator's gate; it means the call cannot proceed."
             ),
             AskRefusal::RoundCapExceeded { cap } => write!(
                 f,
@@ -841,6 +841,33 @@ impl std::fmt::Display for Hex<'_> {
     }
 }
 
+fn declares(capabilities: &Raw, capability: &str) -> bool {
+    member(capabilities.as_bytes(), capability).is_some_and(|v| v != b"null")
+}
+
+/// The capabilities `round` needs and the caller did not declare, distinct, in the order the round
+/// names them.
+pub(crate) fn undeclared_capabilities(
+    round: &AskRoundCfg,
+    capabilities: &Raw,
+) -> [Option<&'static str>; 3] {
+    let mut missing = [None; 3];
+    let mut named = 0;
+    for needed in round
+        .values()
+        .filter_map(|cfg| capability_of(&cfg.method))
+        .filter(|needed| !declares(capabilities, needed))
+    {
+        if !missing.contains(&Some(needed)) {
+            if let Some(slot) = missing.get_mut(named) {
+                *slot = Some(needed);
+                named += 1;
+            }
+        }
+    }
+    missing
+}
+
 /// The entries of `round` whose capability the caller declared, as the operator keyed them.
 fn declared_asks<'a>(
     round: &'a AskRoundCfg,
@@ -848,10 +875,7 @@ fn declared_asks<'a>(
 ) -> impl Iterator<Item = (&'a str, &'a crate::tools_config::AskEntryCfg)> {
     round
         .iter()
-        .filter(|(_, cfg)| {
-            capability_of(&cfg.method)
-                .is_some_and(|k| member(capabilities.as_bytes(), k).is_some_and(|v| v != b"null"))
-        })
+        .filter(|(_, cfg)| capability_of(&cfg.method).is_some_and(|k| declares(capabilities, k)))
         .map(|(key, cfg)| (key.as_str(), cfg))
 }
 
@@ -866,8 +890,7 @@ pub fn asks_for_round<'a>(
     round
         .iter()
         .filter(move |(_, cfg)| {
-            capability_of(&cfg.method)
-                .is_some_and(|k| member(capabilities.as_bytes(), k).is_some_and(|v| v != b"null"))
+            capability_of(&cfg.method).is_some_and(|k| declares(capabilities, k))
         })
         .map(|(key, cfg)| RoundAsk { key, cfg })
 }
@@ -1105,23 +1128,14 @@ pub fn decide_digesting<'d>(
     };
     let mut request_roots = false;
     let mut keys = Vec::with_capacity(this_round.len());
-    for (key, entry) in declared_asks(this_round, caller_capabilities) {
+    for (key, entry) in this_round {
         request_roots |= entry.method == ASK_ROOTS;
-        keys.push(key);
+        keys.push(key.as_str());
     }
-    if keys.is_empty() {
-        let mut required = [None; 3];
-        let mut named = 0;
-        for cfg in this_round.values() {
-            if let Some(k) = capability_of(&cfg.method) {
-                if !required.contains(&Some(k)) {
-                    if let Some(slot) = required.get_mut(named) {
-                        *slot = Some(k);
-                        named += 1;
-                    }
-                }
-            }
-        }
+    // Every ask of a round is a gate the operator wrote. One the caller cannot answer refuses the call:
+    // leaving it out would let a caller skip a confirmation by not declaring the capability.
+    let required = undeclared_capabilities(this_round, caller_capabilities);
+    if keys.is_empty() || required.iter().any(Option::is_some) {
         return AskDecision::Refuse(AskRefusal::NoDeclaredCapability {
             round: next_round,
             required,

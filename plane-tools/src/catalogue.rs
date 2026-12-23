@@ -249,9 +249,11 @@ pub fn match_uri_template<'a>(
     template: &'a str,
     uri: &'a str,
 ) -> Option<BTreeMap<&'a str, &'a str>> {
+    /// `slash` is where the first `/` of `uri` stands: carried along, never searched for again.
     fn matching<'a>(
         template: &'a str,
         uri: &'a str,
+        slash: Option<usize>,
         depth: usize,
         budget: &mut usize,
     ) -> Option<BTreeMap<&'a str, &'a str>> {
@@ -263,13 +265,17 @@ pub fn match_uri_template<'a>(
             return (template == uri).then(BTreeMap::new);
         };
         let uri = uri.strip_prefix(&template[..open])?;
+        let slash = match slash {
+            Some(at) if at < open => uri.find('/'),
+            after => after.map(|at| at - open),
+        };
         let after = &template[open + 1..];
         let close = after.find('}')?;
         let name = &after[..close];
         let tail = &after[close + 1..];
         let stop = &tail[..tail.find('{').unwrap_or(tail.len())];
         if stop.is_empty() {
-            if uri.is_empty() || uri.contains('/') || !tail.is_empty() {
+            if uri.is_empty() || slash.is_some() || !tail.is_empty() {
                 return None;
             }
             let mut bindings = BTreeMap::new();
@@ -278,24 +284,26 @@ pub fn match_uri_template<'a>(
         }
         for (at, _) in uri.char_indices() {
             *budget = budget.checked_sub(1)?;
+            // A binding never spans a `/`, so nothing past the first one can match.
+            if slash.is_some_and(|slash| slash < at) {
+                break;
+            }
             if !uri[at..].starts_with(stop) {
                 continue;
             }
             let value = &uri[..at];
-            if value.contains('/') {
-                break;
-            }
             if value.is_empty() {
                 continue;
             }
-            if let Some(mut bindings) = matching(tail, &uri[at..], depth + 1, budget) {
+            let slash = slash.map(|slash| slash - at);
+            if let Some(mut bindings) = matching(tail, &uri[at..], slash, depth + 1, budget) {
                 bindings.entry(name).or_insert(value);
                 return Some(bindings);
             }
         }
         None
     }
-    matching(template, uri, 0, &mut 100_000)
+    matching(template, uri, uri.find('/'), 0, &mut 100_000)
 }
 
 pub(crate) fn granted(admit: &impl Fn(&str, &str) -> bool, server: &str, namespaced: &str) -> bool {

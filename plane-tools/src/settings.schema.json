@@ -13,6 +13,7 @@
         "hooks": { "type": "array", "items": { "type": "string" } },
         "upstream_credentials": { "type": "string" },
         "resource": { "type": "object" },
+        "mcp": { "$ref": "#/$defs/endpoint" },
         "endpoint": { "$ref": "#/$defs/endpoint" },
         "routes": { "type": "object" },
         "servers": { "type": "object" }
@@ -109,7 +110,7 @@
       "items": { "type": "string" }
     },
     "endpoint": {
-      "description": "The adopted 1.5.5 mcp: block (D_ADOPTS_ROOT mcp -> endpoint). canonical_uri becomes core's routes.<id>.audience.",
+      "description": "The top-level mcp: block as core adopts it into this bag (D_ADOPTS_ROOT mcp -> endpoint). The plane reads it as `resource`; canonical_uri becomes core's routes.<id>.audience.",
       "type": "object",
       "properties": {
         "canonical_uri": { "type": "string", "pattern": "^\\s*https?://[^/?#]+/mcp\\s*$" },
@@ -117,6 +118,7 @@
         "scopes_supported": { "type": "array", "items": { "type": "string" }, "default": [] },
         "allowed_origins": { "type": "array", "items": { "type": "string" }, "default": [] }
       },
+      "required": ["canonical_uri"],
       "additionalProperties": false
     },
     "section": {
@@ -485,38 +487,11 @@
             "mechanism"
           ]
         },
-        "client_identity": {
-          "anyOf": [
-            {
-              "type": "object",
-              "properties": {
-                "cert": {
-                  "$ref": "#/$defs/secret",
-                  "x-busbar-secret": true,
-                  "writeOnly": true
-                },
-                "key": {
-                  "$ref": "#/$defs/secret",
-                  "x-busbar-secret": true,
-                  "writeOnly": true
-                }
-              },
-              "additionalProperties": false,
-              "required": [
-                "cert",
-                "key"
-              ]
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
         "tls": {
           "anyOf": [
             {
               "type": "object",
-              "description": "This member's TLS identity in core's upstream grammar (upstreams.<name>.tls): key pins, an operator CA for this upstream only, busbar's client certificate. ca_cert_pem is the 1.5.x spelling of trust.",
+              "description": "This member's TLS identity in core's upstream grammar (upstreams.<name>.tls): key pins, an operator CA for this upstream only, busbar's client certificate.",
               "properties": {
                 "pin_spki": {
                   "type": "array",
@@ -529,10 +504,6 @@
                   "type": "string",
                   "pattern": "\\S"
                 },
-                "ca_cert_pem": {
-                  "type": "string",
-                  "pattern": "\\S"
-                },
                 "client_identity": {
                   "$ref": "#/$defs/secret",
                   "x-busbar-secret": true,
@@ -540,13 +511,7 @@
                 }
               },
               "additionalProperties": false,
-              "minProperties": 1,
-              "not": {
-                "required": [
-                  "trust",
-                  "ca_cert_pem"
-                ]
-              }
+              "minProperties": 1
             },
             {
               "type": "null"
@@ -627,18 +592,6 @@
             null
           ],
           "default": "streamable_http"
-        },
-        "aud": {
-          "anyOf": [
-            {
-              "type": "string",
-              "pattern": "^https?://",
-              "description": "Absolute HTTP(S) resource indicator, without fragment, userinfo, whitespace or controls."
-            },
-            {
-              "type": "null"
-            }
-          ]
         },
         "grants": {
           "type": "object",
@@ -817,13 +770,7 @@
                   }
                 }
               },
-              "aud": {
-                "type": "null"
-              },
               "upstream_credentials": {
-                "type": "null"
-              },
-              "client_identity": {
                 "type": "null"
               },
               "tls": {
@@ -879,66 +826,15 @@
             }
           },
           "then": {
-            "anyOf": [
-              {
+            "required": [
+              "tls"
+            ],
+            "properties": {
+              "tls": {
+                "type": "object",
                 "required": [
                   "client_identity"
                 ]
-              },
-              {
-                "required": [
-                  "tls"
-                ],
-                "properties": {
-                  "tls": {
-                    "type": "object",
-                    "required": [
-                      "client_identity"
-                    ]
-                  }
-                }
-              }
-            ],
-            "properties": {
-              "client_identity": {
-                "type": "object",
-                "properties": {
-                  "cert": {
-                    "$ref": "#/$defs/secret",
-                    "x-busbar-secret": true,
-                    "writeOnly": true
-                  },
-                  "key": {
-                    "$ref": "#/$defs/secret",
-                    "x-busbar-secret": true,
-                    "writeOnly": true
-                  }
-                },
-                "additionalProperties": false,
-                "required": [
-                  "cert",
-                  "key"
-                ]
-              }
-            }
-          }
-        },
-        {
-          "if": {
-            "required": [
-              "client_identity"
-            ],
-            "properties": {
-              "client_identity": {
-                "type": "object"
-              }
-            }
-          },
-          "then": {
-            "properties": {
-              "url": {
-                "type": "string",
-                "pattern": "^https://"
               }
             }
           }
@@ -1594,6 +1490,36 @@
     "authored_section": {
       "type": "object",
       "properties": {
+        "format": {
+          "const": 2
+        },
+        "servers": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/authored_server"
+          },
+          "propertyNames": {
+            "pattern": "^[a-z0-9_.-]{1,64}$"
+          },
+          "default": {}
+        },
+        "canonical_uri": {
+          "type": "string",
+          "pattern": "^\\s*https?://[^/?#]+/mcp/*\\s*$"
+        },
+        "resource": {
+          "type": "object",
+          "properties": {
+            "canonical_uri": { "type": "string", "pattern": "^\\s*https?://[^/?#]+/mcp/*\\s*$" },
+            "authorization_servers": { "type": "array", "items": { "type": "string", "pattern": "^\\s*https?://[^?#]+\\s*$" }, "default": [] },
+            "scopes_supported": { "type": "array", "items": { "type": "string" }, "default": [] },
+            "allowed_origins": { "type": "array", "items": { "type": "string" }, "default": [] }
+          },
+          "additionalProperties": false
+        },
+        "routes": {
+          "type": "object"
+        },
         "hooks": {
           "type": "array",
           "items": {
@@ -1606,27 +1532,13 @@
             "own",
             "connection"
           ]
-        },
-        "pools": false
+        }
       },
-      "additionalProperties": {
-        "$ref": "#/$defs/authored_server"
-      },
-      "propertyNames": {
-        "anyOf": [
-          {
-            "enum": [
-              "hooks",
-              "upstream_credentials",
-              "pools"
-            ]
-          },
-          {
-            "pattern": "^[A-Za-z0-9.-]+$"
-          }
-        ]
-      },
-      "description": "Plane-owned raw tools section grammar; host-injected pools are not writable registration input. Core security/source policy, reserved-name checks, SecretRef resolution and module validation still apply.",
+      "required": [
+        "format"
+      ],
+      "additionalProperties": false,
+      "description": "Plane-owned raw tools section grammar: format 2, with the registrations under `servers`. Host-injected pools are not writable registration input. Core security/source policy, reserved-name checks, SecretRef resolution and module validation still apply.",
       "allOf": [
         {
           "if": {
@@ -1641,51 +1553,49 @@
           },
           "then": {
             "properties": {
-              "hooks": {},
-              "upstream_credentials": {},
-              "pools": {}
-            },
-            "additionalProperties": {
-              "if": {
-                "required": [
-                  "upstream_credentials"
-                ],
-                "properties": {
-                  "upstream_credentials": {
-                    "const": "own"
+              "servers": {
+                "additionalProperties": {
+                  "if": {
+                    "required": [
+                      "upstream_credentials"
+                    ],
+                    "properties": {
+                      "upstream_credentials": {
+                        "const": "own"
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {}
+                  },
+                  "else": {
+                    "$ref": "#/$defs/connection_server"
                   }
                 }
-              },
-              "then": {
-                "properties": {}
-              },
-              "else": {
-                "$ref": "#/$defs/connection_server"
               }
             }
           },
           "else": {
             "properties": {
-              "hooks": {},
-              "upstream_credentials": {},
-              "pools": {}
-            },
-            "additionalProperties": {
-              "if": {
-                "required": [
-                  "upstream_credentials"
-                ],
-                "properties": {
-                  "upstream_credentials": {
-                    "const": "connection"
+              "servers": {
+                "additionalProperties": {
+                  "if": {
+                    "required": [
+                      "upstream_credentials"
+                    ],
+                    "properties": {
+                      "upstream_credentials": {
+                        "const": "connection"
+                      }
+                    }
+                  },
+                  "then": {
+                    "$ref": "#/$defs/connection_server"
+                  },
+                  "else": {
+                    "properties": {}
                   }
                 }
-              },
-              "then": {
-                "$ref": "#/$defs/connection_server"
-              },
-              "else": {
-                "properties": {}
               }
             }
           }

@@ -23,7 +23,7 @@
 //! | `task/<id>/v2/<nonce>/lease` | exact working state, renewed under the state and lease predicates |
 //! | `task/<id>/v2/<nonce>/<gen>/run` | per-incarnation, one-time run claim |
 //! | `task/<id>/v2/<nonce>/<gen>/park/<n>` | exact chunks of the current versioned park |
-//! | `task/<id>/v2/<nonce>/<gen>/{owner,relay}` | tagged cumulative operator and current member answers |
+//! | `task/<id>/v2/<nonce>/<gen>/{owner,relay}[/<n>]` | tagged cumulative operator and current member answers |
 //! | `task/<id>/layout` | the terminal result layout marker |
 //! | `task/<id>/r/!<n>` | the terminal value, in chunks committed with the state |
 //!
@@ -31,7 +31,9 @@
 //! cancel committed first always wins and a late result never overwrites it.
 
 mod active;
-pub(crate) use active::{ActiveV2, ParkBundle, ParkRead, Progress, RelayPermit, HEARTBEAT_CHECK};
+pub(crate) use active::{
+    ActiveV2, ParkBundle, ParkRead, Progress, RelayPermit, BAG_CHUNKS, HEARTBEAT_CHECK, PARK_BAGS,
+};
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -50,7 +52,7 @@ use crate::checks::{elements, member, text_member};
 use crate::raw::Raw;
 use crate::tools_config::{AskRoundCfg, TaskSupport};
 
-/// How long a terminal task's records stand, and the `ttlMs` its wire shape states.
+/// How long a terminal task's records stand after it ended.
 pub const TASK_TTL_MS: u64 = 300_000;
 
 /// The poll cadence busbar suggests. Advisory: a client that polls faster is not refused.
@@ -1488,6 +1490,15 @@ impl Task {
         Raw::of(&Members(self.relayed.iter().map(|(k, v)| (k.as_str(), v))))
     }
 
+    /// The `ttlMs` the task's wire shapes state, which a client adds to `createdAt`: its records expire a
+    /// retention after the task last moved.
+    fn ttl_ms(&self) -> u64 {
+        self.state
+            .at_ms
+            .saturating_add(self.state.ttl_s().saturating_mul(1000))
+            .saturating_sub(self.meta.created_ms)
+    }
+
     /// The `DetailedTask` a `tasks/get` answers with, minus the `resultType` the response builder stamps
     /// ([`Detailed::complete`]). `requestState` is ABSENT and its absence is load-bearing: SEP-2663 removed
     /// it from the v2 wire.
@@ -1513,7 +1524,7 @@ impl Task {
             result_type: None,
             status: self.state.status.token(),
             task_id: self.id,
-            ttl_ms: TASK_TTL_MS,
+            ttl_ms: self.ttl_ms(),
         }
     }
 
@@ -1530,7 +1541,7 @@ impl Task {
             result_type: None,
             status: self.state.status.token(),
             task_id: self.id,
-            ttl_ms: TASK_TTL_MS,
+            ttl_ms: self.ttl_ms(),
         }
     }
 }
@@ -1793,6 +1804,7 @@ pub(crate) fn cancel_ops(o: &mut impl Ops, id: &str, seen: &Task, now_ms: u64) -
         &seen.meta_raw,
         state.ttl_s(),
     )?;
+    seen.state.drop_documents(o, id)?;
     o.del(format_args!("{}", seen.state.lease_key(id)))
 }
 
@@ -1849,6 +1861,10 @@ pub(crate) fn terminal_ops(
         .enumerate()
     {
         o.put(format_args!("task/{id}/r/!{index:04}"), chunk, ttl_s)?;
+    }
+    // The answers go with the run, where the commit has room beside the result's own chunks.
+    if chunks as usize + BAG_CHUNKS + 8 <= busbar_plugin_sdk::records::commit::MAX_OPS as usize {
+        task.state.drop_documents(o, id)?;
     }
     o.del(format_args!("{}", task.state.lease_key(id)))
 }

@@ -851,6 +851,7 @@ pub struct Mcp {
     ungoverned_stream_noted: std::sync::atomic::AtomicBool,
     carriers: carrier::Carriers,
     streams: std::sync::Arc<stream_quota::Streams>,
+    announced: held::Announced,
     /// Reusable tool verification per HTTP member with deployment-owned credentials.
     pub(crate) freshness: std::collections::BTreeMap<String, Freshness>,
 }
@@ -925,6 +926,7 @@ impl Open for Mcp {
             Fail::refused_because(busbar_plugin_sdk::fail::refused::R_CONFIG, text)
         })?;
         let catalogue = catalogue::Catalogue::build(generation, &settled.section);
+        let announced = held::Announced::of(settled.section.servers.keys(), &catalogue);
         let converted = settled.config.map(|config| Converted { config });
         let freshness = settled
             .section
@@ -949,6 +951,7 @@ impl Open for Mcp {
             converted,
             ungoverned_stream_noted: std::sync::atomic::AtomicBool::new(false),
             streams: std::sync::Arc::default(),
+            announced,
             freshness,
         })
     }

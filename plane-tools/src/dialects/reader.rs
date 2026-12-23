@@ -2,8 +2,8 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 use crate::ir::{
-    Ask, AskKind, AskParameters, Completion, Content, ContentKind, Elicitation, ElicitationMode,
-    Error, Extensions, Json, Resource, ResourceBody, ResultData,
+    Completion, Content, ContentKind, Elicitation, ElicitationMode, Error, Extensions,
+    Json, Resource, ResourceBody,
 };
 use std::borrow::Cow;
 
@@ -11,14 +11,35 @@ fn string<'a>(object: Json<'a>, name: &str, path: &'static str) -> Result<Cow<'a
     object.member(name).and_then(Json::text).ok_or(Error(path))
 }
 
+/// Open members found by scanning before an index takes over: a scan per member is quadratic in a
+/// count the peer chooses.
+const SCANNED_MEMBERS: usize = 16;
+
+/// The members `known` does not name, in first-seen order; a repeated name keeps its last value.
 fn extensions<'a>(object: Json<'a>, known: &[&str]) -> Extensions<'a> {
-    let mut out = Vec::new();
+    let mut out: Extensions<'a> = Vec::new();
+    let mut index: std::collections::BTreeMap<Cow<'a, str>, usize> =
+        std::collections::BTreeMap::new();
     object.members(|key, value| {
-        if !known.contains(&key.as_ref()) {
-            if let Some((_, old)) = out.iter_mut().find(|(name, _)| name == &key) {
-                *old = value;
-            } else {
-                out.push((key, value));
+        if known.contains(&key.as_ref()) {
+            return;
+        }
+        let held = if index.is_empty() {
+            out.iter().position(|(name, _)| *name == key)
+        } else {
+            index.get(&key).copied()
+        };
+        if let Some(at) = held {
+            out[at].1 = value;
+            return;
+        }
+        if !index.is_empty() {
+            index.insert(key.clone(), out.len());
+        }
+        out.push((key, value));
+        if index.is_empty() && out.len() > SCANNED_MEMBERS {
+            for (at, (name, _)) in out.iter().enumerate() {
+                index.insert(name.clone(), at);
             }
         }
     });
@@ -110,14 +131,6 @@ fn content_other<'a>(
         annotations: value.member("annotations"),
         extensions: extensions(value, known),
     })
-}
-
-pub(crate) fn ask_kind(method: Option<&str>) -> AskKind {
-    match method {
-        Some("roots/list") => AskKind::Roots,
-        Some("elicitation/create") => AskKind::Elicitation,
-        _ => AskKind::Sampling,
-    }
 }
 
 pub(crate) fn input_required(result: Json<'_>) -> bool {
@@ -339,169 +352,12 @@ pub(crate) fn validate_complete(bytes: &[u8], destination: bool) -> Result<(), E
     array(blocks, "content", validate_block)
 }
 
-pub(crate) fn read_result(bytes: &[u8]) -> Result<ResultData<'_>, Error> {
-    let object = Json::read(bytes).map_err(|_| Error("result"))?;
-    if object
-        .bytes()
-        .iter()
-        .find(|b| !b.is_ascii_whitespace())
-        .is_none_or(|b| *b != b'{')
-    {
-        return Err(Error("result"));
-    }
-    let completion = completion(object)?;
-    let content = object
-        .member("content")
-        .map(|array| {
-            let mut blocks = Vec::new();
-            let mut failure = None;
-            if !array.elements(|value| match content(value, extensions) {
-                Ok(block) => blocks.push(block),
-                Err(error) => failure = Some(error),
-            }) {
-                return Err(Error("content"));
-            }
-            if let Some(error) = failure {
-                return Err(error);
-            }
-            Ok(blocks)
-        })
-        .transpose()?;
-    let asks = object
-        .member("inputRequests")
-        .map(|requests| {
-            if !requests.bytes().starts_with(b"{") {
-                return Err(Error("inputRequests"));
-            }
-            let mut asks = Vec::new();
-            let mut failure = None;
-            requests.members(|id, request| {
-                let method = request.member("method").and_then(Json::text);
-                let parameters =
-                    match read_ask_parameters(method.as_deref(), request.member("params")) {
-                        Ok(parameters) => parameters,
-                        Err(error) => {
-                            failure = Some(error);
-                            return;
-                        }
-                    };
-                let ask = Ask {
-                    kind: ask_kind(method.as_deref()),
-                    id,
-                    method,
-                    parameters,
-                    extensions: extensions(request, &["method", "params"]),
-                };
-                if let Some(old) = asks.iter_mut().find(|old: &&mut Ask<'_>| old.id == ask.id) {
-                    *old = ask;
-                } else {
-                    asks.push(ask);
-                }
-            });
-            failure.map_or(Ok(asks), Err)
-        })
-        .transpose()?;
-    let is_error = is_error(object)?;
-    Ok(ResultData {
-        completion,
-        explicit_completion: object.member("resultType").is_some(),
-        content,
-        structured: object.member("structuredContent"),
-        is_error,
-        asks,
-        extensions: extensions(
-            object,
-            &[
-                "resultType",
-                "content",
-                "structuredContent",
-                "isError",
-                "inputRequests",
-            ],
-        ),
-    })
-}
-
 fn object(value: Json<'_>, path: &'static str) -> Result<(), Error> {
     if value.bytes().starts_with(b"{") {
         Ok(())
     } else {
         Err(Error(path))
     }
-}
-
-fn read_ask_parameters<'a>(
-    method: Option<&str>,
-    params: Option<Json<'a>>,
-) -> Result<Option<AskParameters<'a>>, Error> {
-    let Some(params) = params else {
-        return if matches!(
-            method,
-            Some("elicitation/create" | "sampling/createMessage")
-        ) {
-            Err(Error("inputRequests[].params"))
-        } else {
-            Ok(None)
-        };
-    };
-    object(params, "inputRequests[].params")?;
-    let parameters = match method {
-        Some("roots/list") => AskParameters::Roots(extensions(params, &[])),
-        Some("elicitation/create") => {
-            let message = string(params, "message", "params.message")?;
-            let mode = params
-                .member("mode")
-                .map(|mode| mode.text().ok_or(Error("params.mode")))
-                .transpose()?;
-            let (interaction, known): (_, &[&str]) = match mode.as_deref() {
-                None | Some("form") => {
-                    let schema = params
-                        .member("requestedSchema")
-                        .ok_or(Error("params.requestedSchema"))?;
-                    object(schema, "params.requestedSchema")?;
-                    if schema.member("type").and_then(Json::text).as_deref() != Some("object") {
-                        return Err(Error("params.requestedSchema.type"));
-                    }
-                    object(
-                        schema
-                            .member("properties")
-                            .ok_or(Error("params.requestedSchema.properties"))?,
-                        "params.requestedSchema.properties",
-                    )?;
-                    (
-                        ElicitationMode::Form {
-                            schema,
-                            explicit: mode.is_some(),
-                        },
-                        &["message", "mode", "requestedSchema", "task"],
-                    )
-                }
-                Some("url") => (
-                    ElicitationMode::Url {
-                        url: string(params, "url", "params.url")?,
-                        id: optional(params, "elicitationId")?,
-                    },
-                    &["message", "mode", "url", "elicitationId", "task"],
-                ),
-                _ => return Err(Error("params.mode")),
-            };
-            let elicitation = Elicitation {
-                message,
-                interaction,
-                task: optional(params, "task")?,
-                extensions: extensions(params, known),
-            };
-            elicitation_fits(&elicitation)?;
-            AskParameters::Elicitation(elicitation)
-        }
-        Some("sampling/createMessage") => {
-            let sampling = Sampling::decode(params, "params")?;
-            sampling_fits(&sampling)?;
-            AskParameters::Sampling(Box::new(sampling))
-        }
-        _ => AskParameters::Unknown(params),
-    };
-    Ok(Some(parameters))
 }
 
 pub(crate) fn read_tool_call(bytes: &[u8]) -> Result<crate::ir::ToolCall<'_>, Error> {

@@ -75,3 +75,51 @@ fn settle_refuses_a_canonical_uri_that_differs_from_a_route_audience() {
         refused.text()
     );
 }
+
+/// P1-3: the top-level `mcp:` block core copies into the bag is the endpoint's facts.
+#[test]
+fn settle_reads_the_mcp_block_under_either_name_core_gives_it() {
+    for name in ["mcp", "endpoint"] {
+        let bag = format!(
+            r#"{{"format":2,"{name}":{{"canonical_uri":"{AUDIENCE}","authorization_servers":["https://login.example.com"]}},"servers":{{}}}}"#
+        );
+        let doc = written(bag.as_bytes());
+        assert!(doc.get(name).is_none(), "{doc}");
+        assert_eq!(
+            doc["resource"]["authorization_servers"][0].as_str(),
+            Some("https://login.example.com")
+        );
+        for id in crate::describe::AUDIENCE_ROUTES {
+            let key = id.to_string();
+            assert_eq!(
+                doc["routes"][key.as_str()]["audience"].as_str(),
+                Some(AUDIENCE)
+            );
+        }
+        let missing = format!(r#"{{"format":2,"{name}":{{}},"servers":{{}}}}"#);
+        assert!(settle(missing.as_bytes()).is_err(), "{name}");
+    }
+    let differing = format!(
+        r#"{{"format":2,"mcp":{{"canonical_uri":"{AUDIENCE}"}},"resource":{{"canonical_uri":"https://other.example/mcp"}},"servers":{{}}}}"#
+    );
+    assert!(settle(differing.as_bytes()).is_err());
+}
+
+/// P2-7: an audience no token can carry, or that names another path, refuses boot.
+#[test]
+fn settle_refuses_an_audience_that_cannot_name_the_endpoint() {
+    for (uri, why) in [
+        ("", "is required"),
+        ("gateway.example.com/mcp", "absolute http(s) URI"),
+        ("https://gateway.example.com?x/mcp", "query or fragment"),
+        ("https://gateway.example.com/mcp#part", "query or fragment"),
+        ("https://gateway.example.com", "has no path"),
+        ("https://gateway.example.com/tools", "served only at `/mcp`"),
+    ] {
+        let bag = format!(r#"{{"format":2,"canonical_uri":"{uri}","servers":{{}}}}"#);
+        let Err(refused) = settle(bag.as_bytes()) else {
+            panic!("`{uri}` boots");
+        };
+        assert!(refused.text().contains(why), "`{uri}`: {}", refused.text());
+    }
+}

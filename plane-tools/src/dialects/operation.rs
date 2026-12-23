@@ -181,10 +181,52 @@ impl Encode for Reference<'_> {
 
 impl<'a> Decode<'a> for Elicitation<'a> {
     fn decode(value: Json<'a>, path: &'static str) -> Result<Self, Error> {
-        match read_ask_parameters(Some("elicitation/create"), Some(value))? {
-            Some(AskParameters::Elicitation(elicitation)) => Ok(elicitation),
-            _ => Err(Error(path)),
-        }
+        object(value, path)?;
+        let message = string(value, "message", "params.message")?;
+        let mode = value
+            .member("mode")
+            .map(|mode| mode.text().ok_or(Error("params.mode")))
+            .transpose()?;
+        let (interaction, known): (_, &[&str]) = match mode.as_deref() {
+            None | Some("form") => {
+                let schema = value
+                    .member("requestedSchema")
+                    .ok_or(Error("params.requestedSchema"))?;
+                object(schema, "params.requestedSchema")?;
+                if schema.member("type").and_then(Json::text).as_deref() != Some("object") {
+                    return Err(Error("params.requestedSchema.type"));
+                }
+                object(
+                    schema
+                        .member("properties")
+                        .ok_or(Error("params.requestedSchema.properties"))?,
+                    "params.requestedSchema.properties",
+                )?;
+                (
+                    ElicitationMode::Form {
+                        schema,
+                        explicit: mode.is_some(),
+                    },
+                    &["message", "mode", "requestedSchema", "task"],
+                )
+            }
+            Some("url") => (
+                ElicitationMode::Url {
+                    url: string(value, "url", "params.url")?,
+                    id: optional(value, "elicitationId")?,
+                },
+                &["message", "mode", "url", "elicitationId", "task"],
+            ),
+            _ => return Err(Error("params.mode")),
+        };
+        let elicitation = Self {
+            message,
+            interaction,
+            task: optional(value, "task")?,
+            extensions: extensions(value, known),
+        };
+        elicitation_fits(&elicitation)?;
+        Ok(elicitation)
     }
 }
 impl Entries for Elicitation<'_> {
@@ -196,7 +238,8 @@ impl Entries for Elicitation<'_> {
         }
         match &self.interaction {
             ElicitationMode::Form { schema, explicit } => {
-                if *explicit {
+                // A revision without the member has forms only: the default is left unsaid.
+                if *explicit && SAMPLING_TOOLS {
                     map.serialize_entry("mode", "form")?;
                 }
                 map.serialize_entry("requestedSchema", schema)
@@ -303,11 +346,7 @@ fn elicitation_fits(elicitation: &Elicitation<'_>) -> Result<(), Error> {
         return Err(Error("params.task"));
     }
     match &elicitation.interaction {
-        ElicitationMode::Url { .. } | ElicitationMode::Form { explicit: true, .. }
-            if !SAMPLING_TOOLS =>
-        {
-            Err(Error("params.mode"))
-        }
+        ElicitationMode::Url { .. } if !SAMPLING_TOOLS => Err(Error("params.mode")),
         ElicitationMode::Url { id: None, .. } if TASK => Err(Error("params.elicitationId")),
         _ => Ok(()),
     }
@@ -361,9 +400,6 @@ pub(crate) fn operation_fits(op: &Operation<'_>) -> Result<(), Error> {
         O::GetTask(_) | O::CancelTask(_) if !SAMPLING_TOOLS => Err(Error("method")),
         O::Notification(N::Cancelled(c)) if !TASK && c.id.is_none() => {
             Err(Error("params.requestId"))
-        }
-        O::Notification(N::Progress(p)) if !STRUCTURED && p.message.is_some() => {
-            Err(Error("params.message"))
         }
         _ => Ok(()),
     }

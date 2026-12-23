@@ -62,10 +62,21 @@ route = 2
 auth = 1
 method = "POST"
 path = "/mcp"
-headers = [["content-type", "application/json"], ["mcp-protocol-version", "2026-07-28"]]
+headers = [["content-type", "application/json"], ["mcp-protocol-version", "2026-07-28"], ["mcp-method", "prompts/list"]]
 body = '''{"jsonrpc": "2.0", "id": 1, "method": "prompts/list", "params": {"_meta": {
     "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}}}}'''
 status = 200
+
+# A stateless request states its method in `Mcp-Method` as well: the header is required.
+[[plane.cases]]
+route = 2
+auth = 1
+method = "POST"
+path = "/mcp"
+headers = [["content-type", "application/json"], ["mcp-protocol-version", "2026-07-28"]]
+body = '''{"jsonrpc": "2.0", "id": 1, "method": "prompts/list", "params": {"_meta": {
+    "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}}}}'''
+status = 400
 
 [[plane.cases]]
 route = 2

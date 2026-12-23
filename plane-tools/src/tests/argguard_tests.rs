@@ -80,12 +80,25 @@ fn an_already_visited_schema_at_the_depth_limit_is_complete() {
 
 #[test]
 fn argument_preflight_charges_decoded_keys_before_their_values() {
-    let mut nodes = super::MAX_INSPECTION_WORK - 3;
+    let weigh = |nodes| {
+        let mut written = super::Written {
+            nodes,
+            ..Default::default()
+        };
+        let result = super::weigh_written(br#"{"\u0061":0,"b":1}"#, 0, &mut written);
+        (result, written.nodes, written.keys)
+    };
     assert_eq!(
-        super::weigh_written(br#"{"\u0061":0,"b":1}"#, 0, &mut nodes),
-        Err(ArgWhy::WorkExceeded)
+        weigh(0),
+        (Ok(()), 3, 4),
+        "an escaped key by its decoded length"
     );
-    assert_eq!(nodes, super::MAX_INSPECTION_WORK + 1);
+    let max = super::MAX_INSPECTION_WORK;
+    assert_eq!(
+        weigh(max - 1),
+        (Err(ArgWhy::WorkExceeded), max + 1, 2),
+        "nothing is read past the budget"
+    );
 }
 
 #[test]
@@ -2049,4 +2062,52 @@ fn fragment_escapes_are_strict_hex_pairs() {
     for (raw, want) in table {
         assert_eq!(super::percent_decoded(raw).as_deref(), *want, "{raw:?}");
     }
+}
+
+/// P1-1: a schema that costs a destination format per member is charged for the text it reads.
+#[test]
+fn declared_formats_over_long_text_exhaust_the_inspection_budget() {
+    let mut members = busbar_plugin_sdk::json::Map::new();
+    for n in 0..400 {
+        let name = format!("p{n}");
+        members.insert(name, json!({"allOf": [
+            {"format": "uri"}, {"format": "hostname"}, {"format": "iri"}, {"format": "idn-hostname"}
+        ]}));
+    }
+    let schema =
+        json!({ "properties": Value::from(members), "additionalProperties": {"format": "uri"} });
+    assert!(guard(
+        &schema,
+        &json!({"p0": "https://api.example.org/"}),
+        public()
+    )
+    .is_ok());
+    let refused = guard(&schema, &json!({"p0": "a".repeat(900_000)}), |_| {
+        panic!("nothing is judged past the budget")
+    })
+    .unwrap_err();
+    assert_eq!(refused.why, ArgWhy::WorkExceeded);
+}
+
+/// P1-38: a name core cannot resolve is refused: nothing says it is not a private address.
+#[test]
+fn a_name_that_does_not_resolve_is_refused() {
+    let schema = json!({"properties": {"host": {"format": "hostname"}}});
+    let refused = guard(&schema, &json!({"host": "nowhere.example.org"}), |_| {
+        Some(super::DEST_UNRESOLVABLE)
+    })
+    .unwrap_err();
+    assert_eq!(
+        refused.why,
+        ArgWhy::Unresolvable("nowhere.example.org".into())
+    );
+    assert_eq!(refused.pointer, "/host");
+}
+
+/// P1-38: a URL is judged wherever it opens a string, whatever its schema says of the string.
+#[test]
+fn a_url_in_an_undeclared_string_is_judged_by_its_host() {
+    let args = json!({"note": "http://169.254.169.254/latest"});
+    let refused = guard(&json!({}), &args, |_| Some(DEST_METADATA)).unwrap_err();
+    assert_eq!(refused.pointer, "/note");
 }

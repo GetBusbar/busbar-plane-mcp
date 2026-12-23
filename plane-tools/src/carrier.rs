@@ -2,29 +2,32 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! In-memory state per stdio line carrier (negotiated revision, live asks, and subscriptions),
-//! bounded and dropped on `ADMIN_CARRIER_END`.
+//! bounded and dropped on `ADMIN_CARRIER_END`. Timed output is written by the detached line session
+//! that owns it: core writes the lines a session's piece emits, never those of `ADMIN_TICK`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
-use crate::catalogue::Catalogue;
 use crate::line::{self, LiveAsk, Reply};
 use crate::raw::Raw;
 use crate::revision::Revision;
-use crate::subscribe::{Listen, Standing, Step};
+use crate::subscribe::Listen;
 
-pub const MAX_LIVE_ASKS: usize = 64;
+/// Each live ask and each subscription keeps one line session detached, and the host allows 64 of them.
+pub const MAX_LIVE_ASKS: usize = 40;
 
 pub const MAX_SUBSCRIPTIONS: usize = 16;
 
 pub const MAX_CARRIERS: usize = 1_024;
 
+/// How long an entry outlives the last moment its line session should have touched it. A session that
+/// core ended early leaves its entry behind; this gives the place back.
+const ABANDONED_NS: u64 = line::ASK_TIMEOUT_NS;
+
 #[derive(Debug)]
 struct Subscription {
     listen: Box<Listen>,
-    grants: Arc<crate::session::Grants>,
-    hidden: crate::catalogue::Verdicts,
-    standing: Standing,
+    stepped_ns: u64,
 }
 
 #[derive(Debug, Default)]
@@ -106,6 +109,16 @@ impl Carriers {
         }
         let mut ask = LiveAsk::of(original, fallback, round)?;
         self.make(id, |c| {
+            while let Some((_, n)) = c
+                .due
+                .first()
+                .copied()
+                .filter(|(deadline, _)| now_ns.saturating_sub(*deadline) >= ABANDONED_NS)
+            {
+                if c.take(n).is_none() {
+                    c.due.pop_first();
+                }
+            }
             if c.asks.len() >= MAX_LIVE_ASKS {
                 return None;
             }
@@ -165,20 +178,27 @@ impl Carriers {
                 };
                 dropped |= c.take(n).is_some();
             }
+            while let Some(n) = c
+                .subs
+                .iter()
+                .find_map(|(n, sub)| (sub.listen.id == *request).then_some(*n))
+            {
+                dropped |= c.subs.remove(&n).is_some();
+            }
             dropped
         })
         .unwrap_or(false)
     }
 
+    /// Hold one subscription for the line session that steps it.
     #[must_use]
-    pub fn subscribe_watched(
-        &self,
-        id: u64,
-        listen: Box<Listen>,
-        grants: Arc<crate::session::Grants>,
-        hidden: crate::catalogue::Verdicts,
-    ) -> Option<u64> {
+    pub fn subscribe(&self, id: u64, listen: Box<Listen>, now_ns: u64) -> Option<u64> {
         self.make(id, |c| {
+            while let Some(n) = c.subs.iter().find_map(|(n, sub)| {
+                (now_ns.saturating_sub(sub.stepped_ns) >= ABANDONED_NS).then_some(*n)
+            }) {
+                c.subs.remove(&n);
+            }
             if c.subs.len() >= MAX_SUBSCRIPTIONS {
                 return None;
             }
@@ -187,9 +207,7 @@ impl Carriers {
                 n,
                 Subscription {
                     listen,
-                    grants,
-                    hidden,
-                    standing: Standing::Live,
+                    stepped_ns: now_ns,
                 },
             );
             Some(n)
@@ -197,95 +215,40 @@ impl Carriers {
         .flatten()
     }
 
-    /// Updates a subscription's grants, trust verdicts, and caller standing from its detached watcher
-    /// (which can query core, unlike `tick`); returns `false` if ended.
-    pub fn regrant(
+    /// One step of subscription `sub`, taken by its line session, with a fresh number for a request
+    /// it may write; the step says whether the subscription is over. `None`: it was cancelled.
+    pub fn advance<R>(
         &self,
         id: u64,
         sub: u64,
-        grants: Arc<crate::session::Grants>,
-        hidden: crate::catalogue::Verdicts,
-        standing: Standing,
-    ) -> bool {
+        now_ns: u64,
+        step: impl FnOnce(&mut Listen, u64) -> (bool, R),
+    ) -> Option<R> {
         self.peek(id, |c| {
-            let Some(held) = c.subs.get_mut(&sub) else {
-                return false;
-            };
-            held.grants = grants;
-            held.hidden = hidden;
-            held.standing = standing;
-            true
+            let n = c.number();
+            let held = c.subs.get_mut(&sub)?;
+            held.stepped_ns = now_ns;
+            let (over, told) = step(&mut held.listen, n);
+            if over {
+                c.subs.remove(&sub);
+            }
+            Some(told)
         })
-        .unwrap_or(false)
+        .flatten()
     }
 
-    /// Advances all carriers at `now_ns`, returning `(carrier_id, newline_delimited_lines)` for lapsed asks,
-    /// subscription updates, and keepalives.
-    pub fn tick(
-        &self,
-        now_ns: u64,
-        catalogue: &Catalogue,
-        hidden: &impl Fn(&crate::catalogue::ToolEntry) -> bool,
-    ) -> Vec<(u64, Vec<u8>)> {
-        let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
-        let mut owed = Vec::new();
-        for (id, carrier) in table.iter_mut() {
-            let mut lines = Lines::default();
-            while let Some(&(deadline, n)) = carrier.due.first() {
-                if now_ns < deadline {
-                    break;
-                }
-                carrier.due.pop_first();
-                if let Some(ask) = carrier.asks.remove(&n) {
-                    lines.push(ask.fallback.as_bytes());
-                }
+    /// Where ask `n` stands at `now_ns`, for the line session that waits on it.
+    pub fn waited(&self, id: u64, n: u64, now_ns: u64) -> Waited {
+        self.peek(id, |c| {
+            let lapsed = c.asks.get(&n).map(|ask| ask.lapsed(now_ns));
+            if lapsed == Some(false) {
+                return Waited::Pending;
             }
-            let mut pings = 0;
-            for (n, mut sub) in std::mem::take(&mut carrier.subs) {
-                let grants = sub.grants.clone();
-                let admit =
-                    move |kind: &str, name: &str| crate::session::granted(&grants, kind, name);
-                let held_hidden = &sub.hidden;
-                let hides = |entry: &crate::catalogue::ToolEntry| {
-                    hidden(entry)
-                        || held_hidden
-                            .get(&entry.key() as &dyn crate::catalogue::ToolPair)
-                            .is_some_and(|verdict| crate::admin::hides(*verdict))
-                };
-                let standing = sub.standing.clone();
-                let keep =
-                    match sub
-                        .listen
-                        .step_visible(catalogue, &admit, &hides, &standing, &[], now_ns)
-                    {
-                        Step::Frames => {
-                            lines.frames(sub.listen.frames());
-                            true
-                        }
-                        Step::Keepalive => {
-                            pings += 1;
-                            true
-                        }
-                        Step::End => {
-                            lines.frames(sub.listen.frames());
-                            false
-                        }
-                        Step::Quiet => true,
-                        Step::Closed => false,
-                    };
-                if keep {
-                    carrier.subs.insert(n, sub);
-                }
-            }
-            for _ in 0..pings {
-                let n = carrier.number();
-                lines.ping(n);
-            }
-            if lines.count != 0 {
-                owed.push((*id, lines.bytes));
-            }
-        }
-        owed
+            c.take(n).map_or(Waited::Over, |ask| {
+                Waited::Lapsed(ask.fallback.into_bytes())
+            })
+        })
+        .unwrap_or(Waited::Over)
     }
 
     pub fn end(&self, id: u64) {
@@ -296,45 +259,26 @@ impl Carriers {
     }
 }
 
-#[derive(Default)]
-struct Lines {
-    bytes: Vec<u8>,
-    count: usize,
+/// An ask as the line session waiting on it finds it.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Waited {
+    Pending,
+    /// Its time ran out: the caller is owed the original `input_required` result.
+    Lapsed(Vec<u8>),
+    /// It was answered or cancelled, or its carrier ended.
+    Over,
 }
 
-impl Lines {
-    fn next(&mut self) {
-        if self.count != 0 {
-            self.bytes.push(b'\n');
-        }
-        self.count += 1;
-    }
-
-    fn push(&mut self, line: &[u8]) {
-        self.next();
-        self.bytes.extend_from_slice(line);
-    }
-
-    fn frames(&mut self, frames: &[crate::raw::Raw]) {
-        for frame in frames {
-            self.next();
-            let start = self.bytes.len();
-            if busbar_plugin_sdk::json::to_writer(&mut self.bytes, frame).is_err() {
-                self.bytes.truncate(start);
-            }
-        }
-    }
-
-    fn ping(&mut self, n: u64) {
-        self.next();
-        let _ = std::io::Write::write_fmt(
-            &mut self.bytes,
-            format_args!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":\"{}{n}\",\"method\":\"ping\"}}",
-                line::ASK_ID_PREFIX
-            ),
-        );
-    }
+/// Write the `ping` numbered `n` into the reused `buf`.
+pub(crate) fn ping_into(buf: &mut Vec<u8>, n: u64) {
+    buf.clear();
+    let _ = std::io::Write::write_fmt(
+        buf,
+        format_args!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":\"{}{n}\",\"method\":\"ping\"}}",
+            line::ASK_ID_PREFIX
+        ),
+    );
 }
 
 #[cfg(test)]

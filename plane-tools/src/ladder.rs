@@ -254,6 +254,9 @@ pub(crate) struct Ladder {
     keep: bool,
     resumed: bool,
     zero_init: bool,
+    /// The member refused the opening `initialize` and was sent the stateless request instead: refusing
+    /// that too leaves the 2024-11-05 event stream.
+    stateless_fallback: bool,
     asked: Revision,
     log_level: Option<crate::ir::Severity>,
     upstream_logging: bool,
@@ -373,6 +376,7 @@ impl Ladder {
             keep: false,
             resumed: false,
             zero_init: false,
+            stateless_fallback: false,
             asked,
             log_level: None,
             upstream_logging: false,
@@ -412,6 +416,7 @@ impl Ladder {
             keep: true,
             resumed: false,
             zero_init: true,
+            stateless_fallback: false,
             asked,
             log_level: None,
             upstream_logging: false,
@@ -450,21 +455,23 @@ impl Ladder {
         Self::resume_with_log(template, revision, session, texts, None)
     }
 
+    /// Resume a kept session, first setting the caller's log level under `logging`'s own id: the session
+    /// outlives this call, and it may not see one id twice.
     pub(crate) fn resume_with_log(
         template: OutboundCall,
         revision: Revision,
         session: TextId,
         texts: &Texts,
-        log_level: Option<crate::ir::Severity>,
+        logging: Option<(crate::ir::Severity, crate::raw::Raw)>,
     ) -> Result<(Self, OutboundCall), crate::ir::Error> {
-        if let Some(level) = log_level.filter(|_| revision.has_sessions()) {
+        if let Some((level, id)) = logging.filter(|_| revision.has_sessions()) {
             let mut request = OutboundRequest::default();
             compat::logging_set_level_request(
                 &mut request,
                 &template,
                 &template.target,
-                revision,
-                Some(texts.get(session)),
+                (revision, Some(texts.get(session))),
+                id.as_bytes(),
                 level,
             );
             let ladder = Ladder {
@@ -481,6 +488,7 @@ impl Ladder {
                 keep: true,
                 resumed: true,
                 zero_init: false,
+                stateless_fallback: false,
                 asked: revision,
                 log_level: Some(level),
                 upstream_logging: true,
@@ -502,8 +510,9 @@ impl Ladder {
             keep: true,
             resumed: true,
             zero_init: false,
+            stateless_fallback: false,
             asked: revision,
-            log_level,
+            log_level: None,
             upstream_logging: false,
         };
         Ok((ladder, lowered))
@@ -593,6 +602,7 @@ impl Ladder {
         let Some(revision) = offered else {
             if std::mem::take(&mut self.zero_init) && matches!(answer.status, 400 | 404 | 405) {
                 self.keep = false;
+                self.stateless_fallback = true;
                 self.rung = Rung::Calling;
                 self.revision = None;
                 return Next::Send(Exchange {
@@ -687,8 +697,9 @@ impl Ladder {
                     &mut request,
                     &self.template,
                     &self.template.target,
-                    revision,
-                    self.session.map(|id| texts.get(id)),
+                    (revision, self.session.map(|id| texts.get(id))),
+                    // The session was opened by this call, so nothing has used the id in it.
+                    br#""busbar-log-0""#,
                     level,
                 );
                 self.rung = Rung::SettingLogLevel;
@@ -743,6 +754,10 @@ impl Ladder {
     }
 
     pub(crate) fn called(&mut self, answer: Answer, texts: &Texts) -> Next {
+        if std::mem::take(&mut self.stateless_fallback) && begins(answer.status, &answer.raw) {
+            self.first = answer;
+            return Next::Link(crate::link::open_request(&self.template));
+        }
         if self.resumed {
             self.resumed = false;
             if answer.status != 404 {

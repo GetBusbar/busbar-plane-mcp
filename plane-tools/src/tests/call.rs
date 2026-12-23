@@ -2472,3 +2472,12 @@ fn sse_resume_meta_ignores_an_id_cut_off_before_its_event_ended() {
     let meta = crate::call::sse_resume_meta(b"id: 1\ndata: \n\nid: 12");
     assert_eq!(meta.last_event_id, Some("1"));
 }
+
+/// P1-14: an id whose event the connection cut short was never delivered, so nothing resumes after it.
+#[test]
+fn sse_resume_meta_ignores_the_id_of_an_event_whose_blank_line_never_came() {
+    let meta = crate::call::sse_resume_meta(b"id: 1\ndata: a\n\nid: 2\ndata: half\n");
+    assert_eq!(meta.last_event_id, Some("1"));
+    let meta = crate::call::sse_resume_meta(b"id: 1\r\ndata: a\r\n\r\nid: 2\r\ndata: b\r\n\r\n");
+    assert_eq!(meta.last_event_id, Some("2"));
+}

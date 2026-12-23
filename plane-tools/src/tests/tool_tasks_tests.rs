@@ -901,7 +901,10 @@ fn the_creation_result_is_flat_and_carries_no_detailed_task_members() {
             "`{member}` is on the creation result"
         );
     }
-    assert_eq!(obj["ttlMs"], TASK_TTL_MS);
+    assert_eq!(
+        obj["ttlMs"], ACTIVE_TASK_ABANDON_MS,
+        "a live task states how long its own records stand"
+    );
     assert_eq!(obj["pollIntervalMs"], TASK_POLL_INTERVAL_MS);
     assert_eq!(obj["content"], json!([]));
     for forbidden in ["task", "result", "error", "inputRequests", "requestState"] {

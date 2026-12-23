@@ -268,20 +268,47 @@ impl std::fmt::Display for AskKey<'_> {
 const COMMIT_CHECK: u32 = 1;
 /// Optional publication, renewal or eviction of a negotiated Apps session.
 const APPS_CACHE_CHECK: u32 = 5;
+/// Checks from here to [`KEPT_CHECK`](rungs::KEPT_CHECK) store one relayed SSE ask each.
+const SSE_ASK_CHECK: u32 = 0x2000_0000;
+
+/// The check of the `round`-th ask a call relays.
+fn sse_ask_check(round: u32) -> u32 {
+    SSE_ASK_CHECK + round % SSE_ASK_CHECK
+}
+
+/// How the renewal of a runner's lease was answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Heartbeat {
+    Renewed,
+    /// A predicate failed: the task or its lease is no longer the runner's.
+    Moved,
+    /// The store took no write, so nothing is known to have changed.
+    Unanswered,
+}
 
 #[derive(Default)]
 struct CommitBatch {
     awaited: Option<CommittedRec>,
     invalid_awaited: bool,
     touched: bool,
-    heartbeat: Option<bool>,
+    heartbeat: Option<Heartbeat>,
+    /// The relayed asks answered, by check, and whether each is stored.
+    asks: BTreeMap<u32, bool>,
 }
 
 impl CommitBatch {
     fn maintenance_only(&self) -> bool {
         !self.invalid_awaited
             && self.awaited.is_none()
-            && (self.touched || self.heartbeat.is_some())
+            && (self.touched || self.heartbeat.is_some() || !self.asks.is_empty())
+    }
+}
+
+fn heartbeat_of(done: &CommittedRec) -> Heartbeat {
+    match (done.status, done.outcome) {
+        (0, commit::APPLIED) => Heartbeat::Renewed,
+        (0, commit::CONFLICT) => Heartbeat::Moved,
+        _ => Heartbeat::Unanswered,
     }
 }
 
@@ -305,14 +332,17 @@ fn read_committed(bytes: &[u8]) -> CommitBatch {
                 batch.awaited = Some(done);
             }
             crate::tool_tasks::HEARTBEAT_CHECK => {
-                batch.heartbeat = Some(
-                    batch.heartbeat.is_none()
-                        && done.status == 0
-                        && done.outcome == commit::APPLIED,
-                );
+                batch.heartbeat = Some(match batch.heartbeat {
+                    None => heartbeat_of(&done),
+                    Some(_) => Heartbeat::Unanswered,
+                });
             }
             flows::SESSION_TOUCH_CHECK | APPS_CACHE_CHECK | rungs::KEPT_CHECK => {
                 batch.touched = true
+            }
+            check if (SSE_ASK_CHECK..rungs::KEPT_CHECK).contains(&check) => {
+                let stored = done.status == 0 && done.outcome == commit::APPLIED;
+                batch.asks.insert(check, stored);
             }
             _ => {}
         }
@@ -320,7 +350,7 @@ fn read_committed(bytes: &[u8]) -> CommitBatch {
     if batch.invalid_awaited {
         batch.awaited = None;
         if batch.heartbeat.is_some() {
-            batch.heartbeat = Some(false);
+            batch.heartbeat = Some(Heartbeat::Unanswered);
         }
     }
     batch
@@ -366,6 +396,8 @@ pub(crate) enum Stage {
     Forwarded,
     Session,
     AskReply,
+    /// The destinations an SSE ask's reply names are being judged.
+    AskReplyJudging,
     /// The commit that spends the pending ask an SSE reply answers is in flight.
     AskReplyRedeeming,
     TaskRead,
@@ -533,6 +565,14 @@ pub(super) struct SseAskReply {
     pub(super) pending: Option<crate::sessions::PendingSseAsk>,
 }
 
+/// An ask written to the caller only once the record its reply is matched by is stored: a caller may
+/// answer as fast as it is asked.
+#[derive(Debug)]
+struct RelayedAsk {
+    check: u32,
+    frame: Vec<u8>,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct SseResume {
     last_event_id: crate::ladder::TextId,
@@ -588,6 +628,8 @@ pub struct Call {
     pub(crate) mirrored_at: usize,
     pub(crate) disposition: Option<Disposition>,
     pub(crate) params: Option<Raw>,
+    /// The log level `params` ask for, once read ([`Call::log_level`]).
+    log_level: Option<Option<crate::ir::Severity>>,
     pub(crate) waiting: u8,
     pub(crate) grants: Vec<String>,
     pub(crate) entitled: std::sync::Arc<Grants>,
@@ -605,6 +647,8 @@ pub struct Call {
     pub(crate) admitted: Option<std::sync::Arc<AdmittedCall>>,
     pub(crate) round: u32,
     ask_rounds: u32,
+    /// Asks whose records are being stored, in the order the member put them.
+    relayed_asks: Vec<RelayedAsk>,
     pub(super) sse_ask_reply: Option<SseAskReply>,
     sse_ask_buf: Vec<u8>,
     sse_frame_buf: Vec<u8>,
@@ -616,6 +660,9 @@ pub struct Call {
     http_sent: Option<Raw>,
     pub(super) http_target: Option<crate::ladder::TextId>,
     http_session: Option<crate::ladder::TextId>,
+    /// The exchange whose event stream was cut once it carried the answer. Pieces of it already
+    /// queued are not another answer.
+    answered_exchange: Option<u32>,
     sse_resume: Option<SseResume>,
     link_fallback_id: Option<Raw>,
     up_scope: Option<String>,
@@ -661,6 +708,7 @@ pub struct Call {
     pub(crate) listen: Option<crate::listen_flow::ListenCall>,
     hold: Option<streams::HeldCall>,
     pub(crate) watch: Option<crate::listen_flow::LineWatch>,
+    pub(crate) ask_wait: Option<crate::line_flow::AskWait>,
     pages: admin::Pages,
     listing_url: String,
     listing_scope: Option<String>,
@@ -677,6 +725,20 @@ pub struct Call {
 }
 
 impl Call {
+    pub(crate) fn set_params(&mut self, params: Option<Raw>) {
+        self.params = params;
+        self.log_level = None;
+    }
+
+    /// The log level the caller asked for. The parameters can be megabytes and do not change while a
+    /// member answers, so they are read once and not on every piece.
+    fn log_level(&mut self) -> Option<crate::ir::Severity> {
+        if self.log_level.is_none() {
+            self.log_level = Some(requested_log_level(self.params.as_ref()));
+        }
+        self.log_level.flatten()
+    }
+
     fn member_revision(&self) -> crate::revision::Revision {
         use crate::revision::Revision;
         if self.channel != Channel::None {
@@ -748,7 +810,7 @@ impl Call {
         Ok(id)
     }
 
-    pub(crate) fn finish(&mut self, out: &mut Out<'_>) -> Result<(), Fail> {
+    pub(crate) fn finish(&mut self, out: &mut impl Writer) -> Result<(), Fail> {
         if self.child_finished {
             return Ok(());
         }
@@ -865,6 +927,7 @@ impl Call {
             mirrored_at: 0,
             disposition: None,
             params: None,
+            log_level: None,
             waiting: 0,
             grants: Vec::new(),
             entitled: std::sync::Arc::default(),
@@ -882,6 +945,7 @@ impl Call {
             admitted: None,
             round: 1,
             ask_rounds: 0,
+            relayed_asks: Vec::new(),
             sse_ask_reply: None,
             sse_ask_buf: Vec::new(),
             sse_frame_buf: Vec::new(),
@@ -913,6 +977,7 @@ impl Call {
             http_sent: None,
             http_target: None,
             http_session: None,
+            answered_exchange: None,
             sse_resume: None,
             link_fallback_id: None,
             up_scope: None,
@@ -938,6 +1003,7 @@ impl Call {
             listen: None,
             hold: None,
             watch: None,
+            ask_wait: None,
             pages: admin::Pages::default(),
             listing_url: String::new(),
             listing_scope: None,
@@ -975,6 +1041,7 @@ impl Call {
             && self.hold.is_none()
             && self.listen.is_none()
             && self.watch.is_none()
+            && self.ask_wait.is_none()
             && self.publication.is_none()
             && self.channel == Channel::None
             && !self.held_link
@@ -988,16 +1055,47 @@ impl Call {
 
     pub(crate) fn answer(
         &mut self,
-        out: &mut Out<'_>,
+        out: &mut impl Writer,
         status: u32,
         body: &[u8],
     ) -> Result<(), Fail> {
         self.answer_maybe_unchanged(out, status, body, None)
     }
 
+    /// `body` as the one line this call's carrier reads, in the revision it negotiated.
+    pub(crate) fn as_line<'b>(
+        &self,
+        body: &'b [u8],
+        tool_call: bool,
+    ) -> std::borrow::Cow<'b, [u8]> {
+        use std::borrow::Cow;
+        let body = crate::line_flow::one_line(body);
+        let Some(revision) = self.revision.filter(|_| !body.is_empty()) else {
+            return body;
+        };
+        let id = match &self.disposition {
+            Some(Disposition::Request { id, .. }) => id.clone(),
+            _ => crate::codec::wire_json::at(&body, "/id")
+                .and_then(|id| crate::codec::wire_json::raw_at(&body, id))
+                .unwrap_or_else(Raw::null),
+        };
+        let changed = match crate::line_flow::lowered(&body, revision, &id, tool_call) {
+            Cow::Owned(lowered) => Some(lowered),
+            Cow::Borrowed(_) => None,
+        };
+        changed.map_or(body, Cow::Owned)
+    }
+
+    /// Answer the line with nothing yet: what the request comes to is written later, on the carrier.
+    /// A held `2024-11-05` link is let go with the session, which has to outlive this answer.
+    pub(crate) fn answer_later(&mut self, out: &mut impl Writer) -> Result<(), Fail> {
+        self.held_link = false;
+        self.answer(out, 200, &[])
+    }
+
     pub(super) fn answer_maybe_unchanged(
         &mut self,
-        out: &mut Out<'_>,
+        out: &mut impl Writer,
         status: u32,
         body: &[u8],
         upstream_body: Option<&[u8]>,
@@ -1014,7 +1112,7 @@ impl Call {
 
     fn answer_unheld(
         &mut self,
-        out: &mut Out<'_>,
+        out: &mut impl Writer,
         status: u32,
         body: &[u8],
         upstream_body: Option<&[u8]>,
@@ -1038,18 +1136,7 @@ impl Call {
         self.responded = true;
         let tool_call = matches!(&self.disposition, Some(Disposition::Request { row, .. }) if row.op == OP_TOOL_CALL);
         if self.line {
-            let body = crate::line_flow::one_line(body);
-            match self.revision {
-                Some(revision) if !body.is_empty() => {
-                    let id = match &self.disposition {
-                        Some(Disposition::Request { id, .. }) => id.clone(),
-                        _ => Raw::null(),
-                    };
-                    let lowered = crate::line_flow::lowered(&body, revision, &id, tool_call);
-                    wire::respond_line(out, &lowered)
-                }
-                _ => wire::respond_line(out, &body),
-            }
+            wire::respond_line(out, &self.as_line(body, tool_call))
         } else if let Some(ses) = self.ses.as_mut().filter(|s| s.serving()) {
             let tool_revision = self.revision.filter(|_| tool_call);
             if self.progress.streaming() && !ses.delivers_to_mailbox() {
@@ -1087,6 +1174,12 @@ impl Call {
         self.stage = Stage::Answered;
         self.responded = true;
         wire::respond(out, status, "text/plain", text.as_bytes())
+    }
+
+    /// The member this call's `2024-11-05` link is held with.
+    fn link_member(&self) -> Option<&str> {
+        self.listing_member()
+            .or_else(|| Some(&*self.admitted.as_ref()?.entry.server))
     }
 
     fn listing_member(&self) -> Option<&str> {
@@ -1146,7 +1239,7 @@ impl Call {
     }
 
     /// Refuses the request, or settles a runner's task as `failed` instead of replying to the caller.
-    pub(crate) fn refuse(&mut self, out: &mut Out<'_>, refusal: &Refusal) -> Result<(), Fail> {
+    pub(crate) fn refuse(&mut self, out: &mut impl Writer, refusal: &Refusal) -> Result<(), Fail> {
         if let Some(ses) = self.ses.as_mut() {
             ses.session_touch = None;
         }
@@ -1343,7 +1436,7 @@ impl Minted {
 enum PublishAsk {
     Tool(Vec<u8>, CallLine),
     Prompt(Vec<u8>, String),
-    Relay(Vec<u8>),
+    Relay(Vec<u8>, CallLine),
 }
 
 #[derive(Debug)]
@@ -1492,7 +1585,7 @@ impl Plane for Mcp {
             route::MCP | route::LINE => {}
             route::ADMIN_CONNECT | route::ADMIN_CHANGES | route::ADMIN_HEALTH => {
                 let call = self.admin_request(req, call, out)?;
-                return self.finish_request(h, req, body.get(), call, out);
+                return Self::finish_request(call, out);
             }
             route::TASK_RUN => {
                 // Task continuations run on the node that received `tasks/update`; this route is unserved.
@@ -1502,12 +1595,12 @@ impl Plane for Mcp {
                     404,
                     "a task continues on the node that received its tasks/update; nothing is delivered here",
                 )?;
-                return self.finish_request(h, req, body.get(), call, out);
+                return Self::finish_request(call, out);
             }
             _ => {
                 let call =
                     self.unserved(call, out, 501, "this route is not served by this build")?;
-                return self.finish_request(h, req, body.get(), call, out);
+                return Self::finish_request(call, out);
             }
         }
         // Single-pass header ingestion: validate `Origin` (DNS-rebinding guard) and stably
@@ -1530,7 +1623,7 @@ impl Plane for Mcp {
                 "application/json",
                 crate::statement::forbidden_origin_body(),
             )?;
-            return self.finish_request(h, req, body.get(), call, out);
+            return Self::finish_request(call, out);
         }
         let body = body.get();
         if body.len() > BODY_MAX {
@@ -1542,7 +1635,7 @@ impl Plane for Mcp {
                 data: None,
             };
             call.refuse(out, &refusal)?;
-            return self.finish_request(h, req, body, call, out);
+            return Self::finish_request(call, out);
         }
         call.project = req.flags & plane::RQ_PROJECT != 0;
         if line {
@@ -1553,17 +1646,17 @@ impl Plane for Mcp {
             };
             call.carrier = req.carrier;
             if self.line_arrival(h, &mut call, &mut value, out)? {
-                return self.finish_request(h, req, body, call, out);
+                return Self::finish_request(call, out);
             }
             self.proceed(h, &mut call, value.as_ref(), out)?;
-            return self.finish_request(h, req, body, call, out);
+            return Self::finish_request(call, out);
         }
         let mut raw = None;
         if self.session_arrival(h, req, &mut call, body, &mut raw, out)? {
-            return self.finish_request(h, req, body, call, out);
+            return Self::finish_request(call, out);
         }
         self.proceed(h, &mut call, raw.as_ref(), out)?;
-        self.finish_request(h, req, body, call, out)
+        Self::finish_request(call, out)
     }
 
     fn upstream(
@@ -1593,6 +1686,7 @@ impl Plane for Mcp {
         }
         s.failed = false;
         s.ask_rounds = 0;
+        s.relayed_asks.clear();
         s.raw.clear();
         s.status = 0;
         s.rung_backoff = None;
@@ -1604,6 +1698,7 @@ impl Plane for Mcp {
         s.http_sent = None;
         s.http_target = None;
         s.http_session = None;
+        s.answered_exchange = None;
         s.sse_resume = None;
         s.link_fallback_id = None;
         if let Some(member) = s.listing_member().map(crate::cold::text) {
@@ -1841,9 +1936,7 @@ impl Plane for Mcp {
         _out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         let refuse = |why: &'static str| Fail::refused_because(refused::R_INVALID, why);
-        let (Some(admitted), Some(params), Some(Disposition::Request { id, .. })) =
-            (&s.admitted, &s.params, &s.disposition)
-        else {
+        let (Some(admitted), Some(params)) = (s.admitted.clone(), &s.params) else {
             return Err(refuse("this request holds no call to rewrite"));
         };
         if admitted.relay.is_some()
@@ -1855,6 +1948,11 @@ impl Plane for Mcp {
         }
         let Some(rewritten) = crate::call::rewritten(params, conversation.get()) else {
             return Err(refuse("the rewrite does not fit a tool call"));
+        };
+        // The caller's headers mirror the arguments it sent; the hook's arguments have their own.
+        self.mirror_params_of(s, Some(&rewritten));
+        let Some(Disposition::Request { id, .. }) = &s.disposition else {
+            return Err(refuse("this request holds no call to rewrite"));
         };
         let entitled = &s.entitled;
         let admit = |kind: &str, name: &str| granted(entitled, kind, name);
@@ -1901,7 +1999,7 @@ impl Plane for Mcp {
         if go.entry.namespaced != admitted.entry.namespaced {
             return Err(refuse("a rewrite does not change the tool a call names"));
         }
-        s.params = Some(rewritten);
+        s.set_params(Some(rewritten));
         s.admitted = Some(std::sync::Arc::new(go));
         Ok(())
     }
@@ -1952,7 +2050,7 @@ impl Plane for Mcp {
     fn render(
         &self,
         _h: &Host,
-        _req: &PlaneReq<'_>,
+        req: &PlaneReq<'_>,
         what: u32,
         arg: Bytes<'_>,
         out: &mut Out<'_>,
@@ -1960,19 +2058,23 @@ impl Plane for Mcp {
         if what != plane::RENDER_REFUSAL {
             return Err(Fail::unsupported());
         }
+        // A notification is never answered on the line, refused or not.
+        if req.route == route::LINE && refuses_notification(arg.get()) {
+            return wire::respond_line(out, &[]);
+        }
         let (status, body) = core_refusal(arg.get());
         wire::respond(out, status, "application/json", &body)
     }
 
     async fn admin(
         &self,
-        h: &'static Host,
+        _h: &'static Host,
         op: u32,
         arg: busbar_plugin_sdk::need::ChainBytes,
     ) -> Result<busbar_plugin_sdk::records::Reply, Fail> {
-        let mut answer = busbar_plugin_sdk::records::Reply::new();
         match op {
-            plane::ADMIN_TICK => self.emit_owed(h, &mut answer)?,
+            // Core forwards no line a tick emits: each line session writes its own when it is due.
+            plane::ADMIN_TICK => {}
             plane::ADMIN_CARRIER_END => {
                 let carrier = arg.with(|bytes| {
                     bytes
@@ -1986,7 +2088,7 @@ impl Plane for Mcp {
             }
             _ => return Err(Fail::unsupported()),
         }
-        Ok(answer)
+        Ok(busbar_plugin_sdk::records::Reply::new())
     }
 
     fn demux(
@@ -2030,19 +2132,10 @@ impl Plane for Mcp {
                 )?;
             }
             (Some("notifications/resources/updated"), None) => {
-                let uri = message.text_at("/params/uri");
-                let key = uri.map(|uri| crate::held::signal_key(key.get(), &uri));
-                if let Some(key) = key.filter(|k| (1..=128).contains(&k.len())) {
-                    out.put_pod_tail(
-                        tag::DEMUX,
-                        &DemuxRec {
-                            slot: 0,
-                            flags: plane::DX_BROADCAST,
-                            _r: 0,
-                        },
-                        key.as_bytes(),
-                    )?;
+                if let Some(uri) = message.text_at("/params/uri") {
+                    self.announced.updated(key.get(), &uri);
                 }
+                heard(0, out)?;
             }
             // Progress token `busbar-<slot>.<round>` targets the attachment without ending its ask.
             (Some("notifications/progress"), None) => {
@@ -2058,14 +2151,15 @@ impl Plane for Mcp {
                     )?;
                 }
             }
-            (Some("notifications/tools/list_changed"), None) => {
-                demux_list_changed("notifications/tools/list_changed", out)?;
-            }
-            (Some("notifications/prompts/list_changed"), None) => {
-                demux_list_changed("notifications/prompts/list_changed", out)?;
-            }
-            (Some("notifications/resources/list_changed"), None) => {
-                demux_list_changed("notifications/resources/list_changed", out)?;
+            (
+                Some(
+                    method @ ("notifications/tools/list_changed"
+                    | "notifications/prompts/list_changed"
+                    | "notifications/resources/list_changed"),
+                ),
+                None,
+            ) => {
+                demux_list_changed(method, &self.announced, key.get(), out)?;
             }
             // Reply ID `<slot>.<n>` completes the attachment's ask.
             (None, Some(id)) => {
@@ -2091,26 +2185,34 @@ impl Plane for Mcp {
     }
 }
 
-/// Route an upstream `*/list_changed` notification to `LIST_CHANGED_SIGNAL_KEY` (preserving
-/// `DX_RESIGHT` on `tools/list_changed`), returning `true` if `method` was handled.
-pub(crate) fn demux_list_changed(method: &str, out: &mut impl Writer) -> Result<bool, Fail> {
-    let flags = match method {
-        "notifications/tools/list_changed" => plane::DX_RESIGHT | plane::DX_BROADCAST,
-        "notifications/prompts/list_changed" | "notifications/resources/list_changed" => {
-            plane::DX_BROADCAST
-        }
-        _ => return Ok(false),
+/// Record an upstream `*/list_changed` announcement for the streams that watch its server; a changed
+/// tool list also has core look again (`DX_RESIGHT`).
+fn demux_list_changed(
+    method: &str,
+    announced: &crate::held::Announced,
+    server: &str,
+    out: &mut impl Writer,
+) -> Result<(), Fail> {
+    let (slot, flags) = match method {
+        "notifications/tools/list_changed" => (0, plane::DX_RESIGHT),
+        "notifications/prompts/list_changed" => (1, 0),
+        _ => (2, 0),
     };
-    out.put_pod_tail(
+    announced.list_changed(server, slot);
+    heard(flags, out)
+}
+
+/// Tell core a message goes to no attachment: this instance has read all there is in it.
+fn heard(flags: u32, out: &mut impl Writer) -> Result<(), Fail> {
+    out.put_pod(
         tag::DEMUX,
         &DemuxRec {
             slot: 0,
             flags,
             _r: 0,
         },
-        crate::held::LIST_CHANGED_SIGNAL_KEY.as_bytes(),
     )?;
-    Ok(true)
+    Ok(())
 }
 
 fn is_notification(message: &Raw) -> bool {
@@ -2171,7 +2273,7 @@ enum GatedStream {
 
 /// Server-initiated records cannot use the carrier's out-of-band EMIT path under a gate.
 /// Refuse this call and cancel its upstream before any of those records can reach the caller.
-pub(crate) fn refuse_unscreened(s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
+pub(crate) fn refuse_unscreened(s: &mut Call, out: &mut impl Writer) -> Result<(), Fail> {
     s.failed = true;
     s.defer_close = true;
     s.gated_stream = GatedStream::Refused;
@@ -2204,50 +2306,48 @@ fn unscreened_refusal(id: Option<Raw>) -> Refusal {
 }
 
 impl Mcp {
-    fn relay_stream(&self, h: &Host, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
+    /// Read every event the member's stream has completed, in order: relay its notifications and asks,
+    /// and stop at the answer to the call. Returns whether the answer has arrived. Each event is read
+    /// once, so a stream costs what it carries however it is cut into pieces.
+    fn relay_stream(&self, h: &Host, s: &mut Call, out: &mut Out<'_>) -> Result<bool, Fail> {
         let to = progress_to(s);
         let caller = s
             .admitted
             .as_ref()
             .and_then(|a| a.progress_token.as_ref())
             .cloned();
-        let log_level = requested_log_level(s.params.as_ref());
-        let sse_asks = !s.line
-            && !s.output
-            && s.ses
-                .as_ref()
-                .is_some_and(|ses| ses.serving() && !ses.delivers_to_mailbox())
-            && s.admitted.is_some();
-        if !sse_asks && (to.is_none() || (caller.is_none() && log_level.is_none())) {
-            return Ok(());
-        }
+        let log_level = s.log_level();
         s.progress.schema_revision = Some(s.member_revision().max(s.caller_revision()));
         let mut begun = s.progress.streaming();
-        while sse_asks || s.progress.relayed() < crate::call::PROGRESS_MAX {
-            let Some(block) = s.progress.next_event(&s.raw) else {
-                break;
-            };
-            let Some(data) = crate::call::first_sse_data(block) else {
+        let mut answered = false;
+        while let Some(block) = s.progress.next_event(&s.raw) {
+            let Some(data) = crate::call::sse_data(block) else {
                 continue;
             };
             if data.is_empty() {
                 continue;
             }
             let bytes = data.as_bytes();
-            let is_server_request = crate::codec::wire_json::at(bytes, "/method").is_some()
-                && crate::codec::wire_json::at(bytes, "/id")
-                    .is_some_and(|id| id.of(bytes) != b"null");
-            if is_server_request {
-                if !sse_asks {
-                    continue;
+            if crate::codec::wire_json::at(bytes, "/method").is_none() {
+                answered = s
+                    .http_sent
+                    .as_ref()
+                    .is_some_and(|sent| crate::call::answers(bytes, sent));
+                if answered {
+                    break;
                 }
+                continue;
+            }
+            let is_server_request =
+                crate::codec::wire_json::at(bytes, "/id").is_some_and(|id| id.of(bytes) != b"null");
+            if is_server_request {
                 s.sse_ask_buf.clear();
                 s.sse_ask_buf.extend_from_slice(bytes);
                 let msg = std::mem::take(&mut s.sse_ask_buf);
-                let res = self.relay_sse_ask(h, s, &mut begun, &msg, out);
+                let res = self.relay_sse_ask(|| h.random::<16>().ok(), s, begun, &msg, out);
                 s.sse_ask_buf = msg;
                 if !res? {
-                    break;
+                    return Ok(false);
                 }
                 continue;
             }
@@ -2265,7 +2365,7 @@ impl Mcp {
         if begun {
             s.progress.begin_stream();
         }
-        Ok(())
+        Ok(answered)
     }
 
     fn fail_sse_ask(
@@ -2274,7 +2374,7 @@ impl Mcp {
         s: &mut Call,
         begun: bool,
         refusal: &AskRefusal,
-        out: &mut Out<'_>,
+        out: &mut impl Writer,
     ) -> Result<bool, Fail> {
         let (refusal, line) = refusal.for_call(admitted);
         if begun {
@@ -2287,23 +2387,32 @@ impl Mcp {
         Ok(false)
     }
 
+    /// Judge one request the member put on the call's stream and store the ask, whose event is written
+    /// once the store has answered ([`Mcp::sse_asks_stored`]). `Ok(false)`: the call was refused over
+    /// it, because an ask nobody will answer leaves the member waiting until the call times out.
+    /// `nonce` names the ask to the caller.
     fn relay_sse_ask(
         &self,
-        h: &Host,
+        nonce: impl FnOnce() -> Option<[u8; 16]>,
         s: &mut Call,
-        begun: &mut bool,
+        begun: bool,
         message: &[u8],
-        out: &mut Out<'_>,
+        out: &mut impl Writer,
     ) -> Result<bool, Fail> {
         let Some(admitted) = s.admitted.clone() else {
             return Ok(true);
         };
         let method = crate::checks::text_member(message, "method");
+        if method.as_deref() == Some("ping") {
+            // Core sends no exchange before the one it is reading has ended, so a pong could only leave
+            // once the stream it answers for is gone. The tool goes on running.
+            return Ok(true);
+        }
         let Some(up_id) = crate::checks::member(message, "id").map(Raw::from_written) else {
             return self.fail_sse_ask(
                 &admitted,
                 s,
-                *begun,
+                begun,
                 &AskRefusal::Malformed {
                     server: crate::cold::owned!("{}", admitted.entry.server),
                     reason: std::borrow::Cow::Borrowed("SSE server request carries no id"),
@@ -2322,7 +2431,7 @@ impl Mcp {
             return self.fail_sse_ask(
                 &admitted,
                 s,
-                *begun,
+                begun,
                 &AskRefusal::Malformed {
                     server: crate::cold::owned!("{}", admitted.entry.server),
                     reason: std::borrow::Cow::Borrowed(
@@ -2341,7 +2450,7 @@ impl Mcp {
             return self.fail_sse_ask(
                 &admitted,
                 s,
-                *begun,
+                begun,
                 &AskRefusal::RoundCapExceeded {
                     server: crate::cold::owned!("{}", admitted.entry.server),
                     cap,
@@ -2354,10 +2463,30 @@ impl Mcp {
             return self.fail_sse_ask(
                 &admitted,
                 s,
-                *begun,
+                begun,
                 &AskRefusal::Ungranted {
                     server: crate::cold::owned!("{}", admitted.entry.server),
                     kind: crate::cold::owned!("{}", ask.key()),
+                },
+                out,
+            );
+        }
+        // The reply to such an ask is a request of its own, which only a session's event stream has.
+        let carried = !s.line
+            && s.task.is_none()
+            && s.ses
+                .as_ref()
+                .is_some_and(|ses| ses.serving() && !ses.delivers_to_mailbox());
+        if !carried {
+            return self.fail_sse_ask(
+                &admitted,
+                s,
+                begun,
+                &AskRefusal::Malformed {
+                    server: crate::cold::owned!("{}", admitted.entry.server),
+                    reason: std::borrow::Cow::Borrowed(
+                        "it asks during the call, and this caller's transport carries no such ask",
+                    ),
                 },
                 out,
             );
@@ -2368,7 +2497,7 @@ impl Mcp {
             return self.fail_sse_ask(
                 &admitted,
                 s,
-                *begun,
+                begun,
                 &AskRefusal::Malformed {
                     server: crate::cold::owned!("{}", admitted.entry.server),
                     reason: std::borrow::Cow::Borrowed(
@@ -2386,7 +2515,7 @@ impl Mcp {
                 &bounds,
                 std::iter::once(message),
             ) {
-                return self.fail_sse_ask(&admitted, s, *begun, &refusal, out);
+                return self.fail_sse_ask(&admitted, s, begun, &refusal, out);
             }
         }
         let req = match crate::registry::read_request(s.member_revision(), message) {
@@ -2395,7 +2524,7 @@ impl Mcp {
                 return self.fail_sse_ask(
                     &admitted,
                     s,
-                    *begun,
+                    begun,
                     &AskRefusal::Malformed {
                         server: crate::cold::owned!("{}", admitted.entry.server),
                         reason: std::borrow::Cow::Borrowed(err.0),
@@ -2408,7 +2537,7 @@ impl Mcp {
             return self.fail_sse_ask(
                 &admitted,
                 s,
-                *begun,
+                begun,
                 &AskRefusal::Malformed {
                     server: crate::cold::owned!("{}", admitted.entry.server),
                     reason: std::borrow::Cow::Borrowed(err.0),
@@ -2416,7 +2545,7 @@ impl Mcp {
                 out,
             );
         }
-        let raw_rand = h.random::<16>().map_err(|_| Fail::unsupported())?;
+        let raw_rand = nonce().ok_or_else(Fail::unsupported)?;
         const DIGITS: &[u8; 16] = b"0123456789abcdef";
         let mut quoted = [0u8; 45];
         quoted[0] = b'"';
@@ -2440,7 +2569,7 @@ impl Mcp {
             return self.fail_sse_ask(
                 &admitted,
                 s,
-                *begun,
+                begun,
                 &AskRefusal::Malformed {
                     server: crate::cold::owned!("{}", admitted.entry.server),
                     reason: std::borrow::Cow::Borrowed("cannot lower SSE server request"),
@@ -2454,7 +2583,7 @@ impl Mcp {
             return self.fail_sse_ask(
                 &admitted,
                 s,
-                *begun,
+                begun,
                 &AskRefusal::Malformed {
                     server: crate::cold::owned!("{}", admitted.entry.server),
                     reason: std::borrow::Cow::Borrowed("cannot canonicalize SSE server request"),
@@ -2467,7 +2596,7 @@ impl Mcp {
             return self.fail_sse_ask(
                 &admitted,
                 s,
-                *begun,
+                begun,
                 &AskRefusal::Malformed {
                     server: crate::cold::owned!("{}", admitted.entry.server),
                     reason: std::borrow::Cow::Borrowed("SSE server request exceeds frame limit"),
@@ -2475,15 +2604,9 @@ impl Mcp {
                 out,
             );
         }
-        if !*begun {
-            wire::respond_stream(out)?;
-            *begun = true;
-        }
-        wire::body(out, &s.sse_frame_buf)?;
-        out.put_fact(plane::F_ASK_PENDING, 1)?;
         let ses_key = flows::ses_id(s);
         let member_rev = s.member_revision();
-        s.sse_frame_buf.clear();
+        let frame = std::mem::take(&mut s.sse_frame_buf);
         let mut encoded = std::mem::take(&mut s.sse_frame_buf);
         // The reply is a request of its own: it presents the token scope this call was sent with.
         let scope = s
@@ -2502,16 +2625,68 @@ impl Mcp {
             s.sse_frame_buf = encoded;
             return Err(Fail::unsupported());
         }
-        let stored = wire::store_caller_at(
-            out,
-            &mut s.scratch,
-            format_args!("{}", crate::sessions::AskReplyKey(&ses_key, suffix)),
-            &encoded,
-            600,
-        );
+        let check = sse_ask_check(s.ask_rounds);
+        let stored = crate::commit_writer::with_writer(&mut s.scratch, |w| {
+            use crate::tool_tasks::Ops as _;
+            let key = crate::sessions::AskReplyKey(&ses_key, suffix);
+            w.pred_absent(format_args!("{key}"))?;
+            w.put(format_args!("{key}"), &encoded, 600)?;
+            w.finish(out, check)
+        });
         s.sse_frame_buf = encoded;
         stored?;
+        s.relayed_asks.push(RelayedAsk { check, frame });
+        s.defer_close = true;
         Ok(true)
+    }
+
+    /// The records of relayed asks were answered: write the asks that are stored to the caller, and
+    /// refuse the call over one that is not, whose reply could never be matched.
+    fn sse_asks_stored(
+        &self,
+        s: &mut Call,
+        asks: &BTreeMap<u32, bool>,
+        out: &mut impl Writer,
+    ) -> Result<(), Fail> {
+        let mut asked = false;
+        for (check, stored) in asks {
+            let Some(at) = s.relayed_asks.iter().position(|ask| ask.check == *check) else {
+                continue;
+            };
+            let ask = s.relayed_asks.swap_remove(at);
+            // The call may have ended while the record was being written.
+            if s.responded || s.failed {
+                continue;
+            }
+            let Some(admitted) = s.admitted.clone() else {
+                continue;
+            };
+            let begun = s.progress.streaming();
+            if !stored {
+                self.fail_sse_ask(
+                    &admitted,
+                    s,
+                    begun,
+                    &AskRefusal::Malformed {
+                        server: crate::cold::owned!("{}", admitted.entry.server),
+                        reason: std::borrow::Cow::Borrowed("the ask could not be stored"),
+                    },
+                    out,
+                )?;
+                return Ok(());
+            }
+            if !begun {
+                wire::respond_stream(out)?;
+                s.progress.begin_stream();
+            }
+            wire::body(out, &ask.frame)?;
+            asked = true;
+        }
+        // Core takes this fact once per answer, however many asks the answer carries.
+        if asked {
+            out.put_fact(plane::F_ASK_PENDING, 1)?;
+        }
+        Ok(())
     }
 
     fn sse_ask_reply_loaded(&self, _h: &Host, s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
@@ -2549,6 +2724,65 @@ impl Mcp {
                 code: crate::codec::CODE_INVALID_PARAMS,
                 message: std::borrow::Cow::Owned(reason),
                 data: None,
+            };
+            return s.direct(out, refusal.status, &refusal.body());
+        }
+        if def.exchanges_token && pending.scope.is_none() {
+            // The ask was stored before the member's token exchange was configured. Said here, while
+            // the ask is unspent and the caller can still be told why.
+            let refusal = Refusal {
+                status: 409,
+                id: reply.body.at("/id"),
+                code: crate::codec::CODE_REFUSED,
+                message: "the pending ask names no token scope for this member".into(),
+                data: None,
+            };
+            return s.direct(out, refusal.status, &refusal.body());
+        }
+        // A reply carries caller content to the member as arguments do: its destinations are judged
+        // by the same policy, before the ask is spent.
+        let mut found = indexmap::IndexSet::new();
+        let _ = Self::guard_ask_reply(&reply.body, &mut |dest| {
+            if !found.contains(dest) {
+                found.insert(crate::cold::owned!("{dest}"));
+            }
+            Some(u64::from(plane::DEST_ALLOWED))
+        });
+        if Self::judge_dests(s, found, Stage::AskReplyJudging, out)? {
+            return Ok(());
+        }
+        Self::sse_ask_reply_judged(s, out)
+    }
+
+    /// The argument guard over what an SSE ask's reply carries to the member.
+    fn guard_ask_reply(
+        body: &Raw,
+        judge: &mut dyn FnMut(&str) -> Option<u64>,
+    ) -> Result<(), crate::argguard::ArgRefusal> {
+        ["result", "error"]
+            .into_iter()
+            .filter_map(|name| crate::checks::member(body.as_bytes(), name))
+            .try_for_each(|carried| {
+                crate::argguard::guard_responses(carried, &mut *judge).map(|_| ())
+            })
+    }
+
+    /// The destinations of an SSE ask's reply are judged: spend the ask, or refuse the reply and leave
+    /// the ask for another.
+    fn sse_ask_reply_judged(s: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
+        let Some(reply) = s.sse_ask_reply.as_ref() else {
+            return Ok(());
+        };
+        let judged = &s.judged;
+        if let Err(refused) =
+            Self::guard_ask_reply(&reply.body, &mut |dest| judged.get(dest).copied())
+        {
+            let refusal = Refusal {
+                status: 403,
+                id: reply.body.at("/id"),
+                code: crate::codec::CODE_REFUSED,
+                message: crate::cold::owned!("{refused}").into(),
+                data: Some(Raw::from_written(br#"{"reason":"tool_argument_refused"}"#)),
             };
             return s.direct(out, refusal.status, &refusal.body());
         }
@@ -2601,7 +2835,7 @@ impl Mcp {
         &self,
         s: &mut Call,
         target: &Target<'_>,
-        out: &mut Out<'_>,
+        out: &mut impl Writer,
     ) -> Result<(), Fail> {
         let Some(reply) = s.sse_ask_reply.as_ref() else {
             return Ok(());
@@ -2634,7 +2868,7 @@ impl Mcp {
         if def.exchanges_token && pending.scope.is_none() {
             return wire::attempt(
                 out,
-                plane::ATT_HARD,
+                plane::ATT_DECLINE,
                 plane::FC_NONE,
                 0,
                 "the pending ask names no token scope for this member",
@@ -2649,7 +2883,7 @@ impl Mcp {
         ) else {
             return wire::attempt(
                 out,
-                plane::ATT_HARD,
+                plane::ATT_DECLINE,
                 plane::FC_PROTOCOL,
                 0,
                 "could not restore upstream JSON-RPC id on ask reply",
@@ -2697,8 +2931,9 @@ fn relay_message(s: &mut Call, message: &[u8], out: &mut Out<'_>) -> Result<(), 
     let Some(to) = progress_to(s) else {
         return Ok(());
     };
-    let caller = s.admitted.as_ref().and_then(|a| a.progress_token.as_ref());
-    let log_level = requested_log_level(s.params.as_ref());
+    let log_level = s.log_level();
+    let admitted = s.admitted.clone();
+    let caller = admitted.as_ref().and_then(|a| a.progress_token.as_ref());
     if caller.is_none() && log_level.is_none() {
         return Ok(());
     }
@@ -2733,6 +2968,15 @@ fn core_refusal(arg: &[u8]) -> (u32, Vec<u8>) {
         },
     };
     (refusal.status, refusal.body())
+}
+
+/// Whether the request a core refusal lends in `BODY` is a notification.
+fn refuses_notification(arg: &[u8]) -> bool {
+    Records::new(arg)
+        .flatten()
+        .find(|rec| rec.tag == tag::BODY)
+        .and_then(|rec| crate::codec::wire_json::raw_of(rec.body))
+        .is_some_and(|message| is_notification(&message))
 }
 
 fn refusal_record(bytes: &[u8]) -> Option<(RefusalRec, &[u8])> {
@@ -2777,62 +3021,13 @@ fn end_blocked_stream(
 }
 
 impl Mcp {
-    fn finish_request(
-        &self,
-        h: &Host,
-        req: &PlaneReq<'_>,
-        raw_body: &[u8],
-        mut call: Call,
-        out: &mut Out<'_>,
-    ) -> Result<Call, Fail> {
-        self.try_inline_upstream(h, req, raw_body, &mut call, out)?;
+    /// A tool call always waits on core's answers (its grants, trust and records) before it is sent, so
+    /// no request states its upstream exchange here.
+    fn finish_request(call: Call, out: &mut Out<'_>) -> Result<Call, Fail> {
         if call.can_finish_closed() {
             wire::finish_closed(out)?;
         }
         Ok(call)
-    }
-
-    /// Speculatively formats exchange 0 inline during `Plane::request` when the host supplied
-    /// a matching HTTP `CANDIDATE_TARGET`. On mismatch or inability to format cleanly, emits
-    /// nothing so core runs its normal walk and invokes `Plane::upstream`.
-    fn try_inline_upstream(
-        &self,
-        h: &Host,
-        req: &PlaneReq<'_>,
-        raw_body: &[u8],
-        s: &mut Call,
-        out: &mut Out<'_>,
-    ) -> Result<(), Fail> {
-        let Some(cand) = wire::candidate_target(req) else {
-            return Ok(());
-        };
-        if s.stage != Stage::Forwarded
-            || s.waiting != 0
-            || s.project
-            || s.channel != Channel::None
-            || s.task.is_some()
-            || s.apps.is_some()
-            || s.sse_ask_reply.is_some()
-            || s.look.is_some()
-        {
-            return Ok(());
-        }
-        let Some(admitted) = s.admitted.clone() else {
-            return Ok(());
-        };
-        if *admitted.entry.server != *cand.upstream {
-            return Ok(());
-        }
-        let Some((def, url)) = member_def(self, cand.upstream, cand.base_path) else {
-            return Ok(());
-        };
-        if def.transport == Some(ServerTransport::Stdio) {
-            return Ok(());
-        }
-        let Some(template) = self.template(s, &admitted, cand.upstream, def, &url) else {
-            return Ok(());
-        };
-        self.send_call_with_req_body(h, s, &admitted, def, (template, Some(raw_body)), out)
     }
 
     fn proceed(
@@ -2844,7 +3039,9 @@ impl Mcp {
     ) -> Result<(), Fail> {
         let line = call.line;
         let mut mirrored = crate::client::jsonrpc::Headers::default();
-        if let Some(message) = message {
+        // The line has no headers and a session message had them dropped when it was raised. A stateless
+        // HTTP request states its own: one it left out is missing, whatever its body says.
+        if let Some(message) = message.filter(|_| line || call.ses.is_some()) {
             crate::codec::mirrored(message.as_bytes(), &mut mirrored);
         }
         let field = |name: &str| {
@@ -2884,8 +3081,11 @@ impl Mcp {
             }
             Disposition::Request { .. } => {}
         }
-        call.params = message.and_then(|m| m.at("/params"));
+        call.set_params(message.and_then(|m| m.at("/params")));
         call.disposition = Some(disposition);
+        if line {
+            self.mirror_params(call);
+        }
         // HTTP session arrivals already supplied the projection during the request callback.
         if call.project
             && call.ses.is_none()
@@ -3067,6 +3267,14 @@ impl Mcp {
         random: impl FnOnce() -> Option<[u8; 16]>,
         out: &mut impl Writer,
     ) -> Result<(), Fail> {
+        // A handshake the member refused left its ladder behind, and the first page came from the
+        // stateless listing. The next page's answer is not for that ladder.
+        if s.ladder
+            .as_ref()
+            .is_some_and(|climb| climb.rung() != crate::ladder::Rung::Calling)
+        {
+            s.ladder = None;
+        }
         let negotiated = s.link.as_ref().is_some_and(crate::link::Link::held)
             || s.ladder
                 .as_ref()
@@ -3423,14 +3631,14 @@ impl Mcp {
 
     fn template(
         &self,
-        s: &Call,
+        s: &mut Call,
         admitted: &AdmittedCall,
         member: &str,
         def: &McpServerDefCfg,
         url: &str,
     ) -> Option<crate::call::OutboundCall> {
         let continuation = admitted.relay.as_ref().map(|r| &r.continuation);
-        let log_level = requested_log_level(s.params.as_ref());
+        let log_level = s.log_level();
         outbound_with_session(
             admitted,
             member,
@@ -3449,23 +3657,11 @@ impl Mcp {
         s: &mut Call,
         admitted: &AdmittedCall,
         def: &McpServerDefCfg,
-        template: crate::call::OutboundCall,
-        out: &mut Out<'_>,
-    ) -> Result<(), Fail> {
-        self.send_call_with_req_body(h, s, admitted, def, (template, None), out)
-    }
-
-    fn send_call_with_req_body(
-        &self,
-        h: &Host,
-        s: &mut Call,
-        admitted: &AdmittedCall,
-        def: &McpServerDefCfg,
-        (mut template, req_body): (crate::call::OutboundCall, Option<&[u8]>),
+        mut template: crate::call::OutboundCall,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         let member = &*admitted.entry.server;
-        let warm = s.kept.as_ref().filter(|_| admitted.relay.is_none());
+        let warm = s.kept.filter(|_| admitted.relay.is_none());
         let held = s.link.as_ref().is_some_and(crate::link::Link::held);
         let start_session = !held
             && warm.is_none()
@@ -3488,17 +3684,17 @@ impl Mcp {
                 .as_ref()
                 .is_some_and(crate::link::Link::origin_relative);
         let lowered;
-        let log_level = requested_log_level(s.params.as_ref());
+        let log_level = s.log_level();
         let call = if let Some(carried) = carried {
             lowered = carried;
             &lowered
         } else if let Some((revision, session)) = warm {
+            let logging = match log_level.filter(|_| s.kept_logging) {
+                Some(level) => Some((level, s.http_ids.next("log", || h.random::<16>().ok())?)),
+                None => None,
+            };
             let (climb, resumed) = crate::ladder::Ladder::resume_with_log(
-                template,
-                *revision,
-                *session,
-                &s.texts,
-                log_level.filter(|_| s.kept_logging),
+                template, revision, session, &s.texts, logging,
             )
             .map_err(unrepresentable)?;
             // The caller's level stays with the climb: an expired session is negotiated afresh.
@@ -3544,12 +3740,10 @@ impl Mcp {
         for (name, value) in &call.fields {
             out.put_pair(generic::PAIR, name, value.as_bytes())?;
         }
-        if req_body.is_some_and(|orig| orig == call.body.as_slice()) {
-            wire::up_body_unchanged(out)?;
-        } else {
-            out.put(tag::UP_BODY, &call.body)?;
-        }
-        s.operation_sent = true;
+        out.put(tag::UP_BODY, &call.body)?;
+        // A session opened first is a handshake: the call itself goes out on a later rung, and until then
+        // the member can refuse the attempt.
+        s.operation_sent = !start_session;
         s.progress.sent_http(call, s.revision);
         Ok(())
     }
@@ -3945,8 +4139,11 @@ impl Mcp {
         if flags & plane::P_COMMITTED != 0 {
             let batch = read_committed(bytes);
             committed = batch.awaited;
-            if let Some(applied) = batch.heartbeat {
-                self.task_heartbeat(h, s, out, applied)?;
+            if let Some(beat) = batch.heartbeat {
+                self.task_heartbeat(h, s, out, beat)?;
+            }
+            if !batch.asks.is_empty() {
+                self.sse_asks_stored(s, &batch.asks, out)?;
             }
             if batch.maintenance_only() {
                 flags &= !plane::P_COMMITTED;
@@ -3981,6 +4178,12 @@ impl Mcp {
                     }
                     _ => Rejected::Unavailable,
                 };
+                // The refusal is a terminal of the call like any other.
+                if let PublishAsk::Tool(_, line) | PublishAsk::Relay(_, line) = pending.action {
+                    let reason = crate::ask::AskRefusal::StateRejected(why).audit_reason();
+                    let line = line.ask_unpublished(reason);
+                    self.record_line(out, &mut s.scratch, &line)?;
+                }
                 let refusal = ask_refusal_for(s, why);
                 return s.refuse(out, &refusal);
             }
@@ -3993,6 +4196,9 @@ impl Mcp {
             return Ok(());
         }
         // HTTP and line subscriptions handle their own timer, announcements and re-asked grants.
+        if s.ask_wait.is_some() {
+            return self.ask_wait_piece(h, s, flags, out);
+        }
         if s.listen.is_some() || s.watch.is_some() {
             streams::absorb(s, bytes);
             if flags & plane::P_ENTITLE != 0 {
@@ -4002,24 +4208,16 @@ impl Mcp {
                 s.waiting &= !wait::TRUST;
             }
             return if s.listen.is_some() {
-                self.listen_piece(h, s, flags, bytes, out)
+                self.listen_piece(h, s, flags, out)
             } else {
                 self.watch_piece(h, s, flags, out)
             };
         }
         if s.stage == Stage::Session {
-            return self.session_core(
-                h,
-                s,
-                flags,
-                committed
-                    .filter(|done| done.status == 0)
-                    .map(|done| done.outcome),
-                bytes,
-                out,
-            );
+            return self.session_core(h, s, flags, committed, bytes, out);
         }
         if flags & plane::P_EXHAUSTED != 0 {
+            s.relayed_asks.clear();
             if s.admitted.is_some() || s.apps_read() {
                 if let Some(refusal) = crate::connect::required(bytes) {
                     return self.connection_required(h, s, refusal.url, out);
@@ -4037,6 +4235,24 @@ impl Mcp {
                 _ => None,
             };
             let refusal = crate::call::exhausted(bytes, server.as_deref(), id);
+            // A reply the member never got is not accepted: the caller is told so in HTTP's own terms.
+            if s.sse_ask_reply.take().is_some() {
+                return s.direct(out, refusal.status, &refusal.body());
+            }
+            // A listing that reached no member is a failed contact, which health and the changes view
+            // report until one succeeds.
+            if s.listing_member().is_some() && s.stage != Stage::Viewing {
+                let why = crate::cold::owned!("{}", refusal.message);
+                return self.listing_done(s, Sighting::Failed(why), out);
+            }
+            if let Some(admitted) = s
+                .admitted
+                .clone()
+                .filter(|_| !s.responded && !s.task.as_ref().is_some_and(|t| t.runner))
+            {
+                let line = CallLine::unanswered(&admitted.entry, s.operation_sent);
+                self.record_line(out, &mut s.scratch, &line)?;
+            }
             return s.refuse(out, &refusal);
         }
         // A verification answer belongs to one session-wide check and one active look. Obsolete
@@ -4220,12 +4436,18 @@ impl Mcp {
                 Ok(()) if prompt => self.prompt_render(s, out),
                 Ok(()) => self.judge_phase(h, s, out),
                 Err(why) => {
+                    if let Some(Admission::Go(admitted)) = &s.admission {
+                        let refused = crate::ask::AskRefusal::StateRejected(why);
+                        let line = CallLine::ask_rejected(&admitted.entry, &refused);
+                        self.record_line(out, &mut s.scratch, &line)?;
+                    }
                     let refusal = ask_refusal_for(s, why);
                     s.refuse(out, &refusal)
                 }
             },
             Stage::Judging => self.after_judge(h, s, out),
             Stage::AskReply => self.sse_ask_reply_loaded(h, s, out),
+            Stage::AskReplyJudging => Self::sse_ask_reply_judged(s, out),
             Stage::AskReplyRedeeming => Self::sse_ask_reply_redeemed(s, committed, out),
             Stage::Viewing => self.render_view(s, out),
             _ => Ok(()),
@@ -4585,9 +4807,22 @@ impl Mcp {
         }
         let body_bytes = if flags & plane::P_HEAD != 0 {
             let (head_bytes, body_bytes) = wire::split_head_body(flags, bytes)?;
-            let (status, sse, _) = read_head(head_bytes, s.wall_ns);
+            let (status, sse, retry_after) = read_head(head_bytes, s.wall_ns);
             s.status = status.unwrap_or(0);
             s.sse = sse;
+            // Core renews the caller's connection, or asks for consent again, only when it is told the
+            // member refused the credential.
+            if head_verdict(s.status).1 == plane::FC_AUTH {
+                s.failed = true;
+                wire::member_refusal(out, head_bytes)?;
+                return wire::attempt(
+                    out,
+                    plane::ATT_HARD,
+                    plane::FC_AUTH,
+                    retry_after,
+                    &crate::cold::owned!("the member answered {}", s.status),
+                );
+            }
             if flags & (plane::P_BODY | plane::P_END | plane::P_ERROR) == 0 {
                 return Ok(());
             }
@@ -4645,7 +4880,16 @@ impl Mcp {
             crate::apps_flow::finish_read_as(raw, s.sse, sent, &id, mapping, &job.published, cfg);
         use crate::apps_flow::ReadError;
         let why = match read {
-            Ok(body) => return self.apps_release(s, out, 200, body),
+            Ok(body) => {
+                // A resource in use stays readable for as long as its session goes on using it.
+                let renewed = crate::apps_flow::record_key(&job.published)
+                    .map(|key| [(key, mapping.clone())]);
+                if let Some(renewed) = renewed {
+                    Self::apps_records(out, &mut s.scratch, &renewed)?;
+                    s.defer_close = true;
+                }
+                return self.apps_release(s, out, 200, body);
+            }
             Err(ReadError::Policy(why)) => return Self::apps_refused(s, out, &why),
             Err(ReadError::Upstream(code)) => {
                 crate::cold::owned!("The UI resource server returned JSON-RPC error {code}.")
@@ -4757,14 +5001,23 @@ impl Mcp {
         else {
             return Ok((status, body));
         };
+        let scope = s.apps_scope(self.catalogue.generation());
         match crate::apps_flow::rewrite_reply(
             &body,
             &admitted.entry.server,
             &admitted.entry.namespaced,
             cfg,
-            s.apps_scope(self.catalogue.generation()),
+            scope,
         ) {
-            Ok(done) => {
+            Ok(mut done) => {
+                // The address `tools/list` gave for this tool's UI lives on with the tool's use: a
+                // client that listed once reads it for as long as the session lasts.
+                let _listed = crate::apps_flow::list_projection(
+                    &admitted.entry,
+                    cfg,
+                    scope,
+                    &mut done.mappings,
+                );
                 if !done.mappings.is_empty() {
                     s.defer_close = true;
                 }
@@ -4854,14 +5107,12 @@ impl Mcp {
                         (Some(seal), None) => {
                             seal.roots_epoch.is_none()
                                 && !leg_answers.is_some_and(|answers| {
-                                    t.unbound_relay()
-                                        || self.projected_tool(s, &seal.capability).is_none_or(
-                                            |entry| {
-                                                crate::task_flow::operator_roots_present(
-                                                    entry, answers, None,
-                                                )
-                                            },
-                                        )
+                                    self.projected_tool(s, &seal.capability)
+                                        .is_none_or(|entry| {
+                                            crate::task_flow::operator_roots_present(
+                                                entry, answers, None,
+                                            )
+                                        })
                                 })
                         }
                     };
@@ -5085,7 +5336,10 @@ impl Mcp {
                 )?;
                 self.answer_input_required(h, s, out, &body)
             }
-            PublishAsk::Relay(body) => self.answer_input_required(h, s, out, &body),
+            PublishAsk::Relay(body, line) => {
+                self.record_line(out, &mut s.scratch, &line)?;
+                self.answer_input_required(h, s, out, &body)
+            }
         }
     }
 
@@ -5309,27 +5563,46 @@ impl Mcp {
             }
             Some(u64::from(plane::DEST_ALLOWED))
         });
-        if found.is_empty() {
-            return self.after_judge(h, s, out);
+        if Self::judge_dests(s, found, Stage::Judging, out)? {
+            return Ok(());
         }
-        // Tool arguments are untrusted caller/upstream content, so always refuse private addresses.
-        for (i, dest) in found.iter().enumerate() {
+        self.after_judge(h, s, out)
+    }
+
+    /// Submit `dests` to core's JUDGE and wait in `stage` for the verdicts. Returns whether there is
+    /// anything to wait for.
+    ///
+    /// These are destinations of untrusted caller content: a private address is refused whether it is
+    /// written as one or a name resolves to it, and a name that does not resolve is refused too.
+    fn judge_dests(
+        s: &mut Call,
+        dests: indexmap::IndexSet<String>,
+        stage: Stage,
+        out: &mut Out<'_>,
+    ) -> Result<bool, Fail> {
+        let mut asked = false;
+        for (i, dest) in dests.iter().enumerate() {
             let check = u32::try_from(i).map_err(|_| Fail::unsupported())?;
             if dest.len() > DEST_MAX {
                 s.judged
                     .insert(dest.clone(), u64::from(plane::DEST_NO_HOST));
                 continue;
             }
-            wire::judge(out, check, 0, plane::JUDGE_REFUSE_PRIVATE, dest)?;
+            wire::judge(
+                out,
+                check,
+                0,
+                plane::JUDGE_REFUSE_PRIVATE | plane::JUDGE_RESOLVE,
+                dest,
+            )?;
+            asked = true;
         }
-        s.dests = found;
-        s.waiting |= wait::JUDGE;
-        s.stage = Stage::Judging;
-        if s.dests.iter().all(|d| s.judged.contains_key(d)) {
-            s.waiting &= !wait::JUDGE;
-            return self.after_judge(h, s, out);
+        s.dests = dests;
+        if asked {
+            s.waiting |= wait::JUDGE;
+            s.stage = stage;
         }
-        Ok(())
+        Ok(asked)
     }
 
     /// Argument guard pass 2: apply verdicts fail-closed (missing verdict refuses).
@@ -5380,7 +5653,7 @@ impl Mcp {
     /// Emits the call's audit row (no `LK_CHAIN` STORE: core rejects instance-wide writes on data units).
     pub(crate) fn record_line(
         &self,
-        out: &mut Out<'_>,
+        out: &mut impl Writer,
         buf: &mut Vec<u8>,
         line: &CallLine,
     ) -> Result<(), Fail> {
@@ -5529,7 +5802,7 @@ impl Mcp {
 
     pub(crate) fn channel_send(
         &self,
-        out: &mut Out<'_>,
+        out: &mut impl Writer,
         message: &impl serde::Serialize,
         flags: u32,
     ) -> Result<(), Fail> {
@@ -5537,7 +5810,7 @@ impl Mcp {
     }
 
     /// Writes a message to the child; without `MSG_ASK`, it is sent immediately without queuing.
-    fn channel_write(&self, out: &mut Out<'_>, message: &[u8], flags: u32) -> Result<(), Fail> {
+    fn channel_write(&self, out: &mut impl Writer, message: &[u8], flags: u32) -> Result<(), Fail> {
         out.put_pod_tail(
             tag::EX_MSG,
             &ExMsg {
@@ -5769,6 +6042,11 @@ impl Mcp {
         } else {
             exchange
         };
+        // UP_CUT cannot recall pieces already queued: what follows the answer on the stream it came by is
+        // not a second one, while the session's own rungs may still be under way.
+        if s.answered_exchange == Some(exchange) {
+            return Ok(());
+        }
         if s.link.is_some() {
             return self.piece_from_link(h, s, exchange, flags, bytes, out);
         }
@@ -5806,6 +6084,9 @@ impl Mcp {
                     ));
                     return crate::task_flow::end_task(s, out, &end);
                 }
+                if s.progress.streaming() && !s.responded {
+                    return self.fail_streaming(h, s, "the upstream head carried no status", out);
+                }
                 return wire::attempt(
                     out,
                     sse_resume_attempt_verdict(is_sse_resume, plane::ATT_RETRY),
@@ -5841,6 +6122,12 @@ impl Mcp {
                 }
                 if class == plane::FC_AUTH {
                     wire::member_refusal(out, head_bytes)?;
+                }
+                // The caller already has a response head, so core tries nobody else and the caller's
+                // stream has to end with an answer.
+                if s.progress.streaming() && !s.responded {
+                    let why = crate::cold::owned!("the member answered {status}");
+                    return self.fail_streaming(h, s, &why, out);
                 }
                 return wire::attempt(
                     out,
@@ -5900,6 +6187,10 @@ impl Mcp {
         if s.failed {
             return Ok(());
         }
+        let task_awaiting_end = s
+            .task
+            .as_ref()
+            .is_some_and(|t| t.runner && t.live && !t.settling);
         if flags & plane::P_BODY != 0 {
             if s.raw.len().saturating_add(body_bytes.len()) > ANSWER_MAX {
                 if s.progress.streaming() {
@@ -5951,45 +6242,49 @@ impl Mcp {
                         }
                         _ => {}
                     }
-                } else {
-                    self.relay_stream(h, s, out)?;
-                    if is_sse_resume && !s.failed && !s.responded {
-                        if let Some(sent) = s.http_sent.as_ref() {
-                            let body = crate::call::answer_body(&s.raw, true, sent);
-                            if crate::client::jsonrpc::read_answer(&body, sent).is_ok() {
-                                let origin =
-                                    s.sse_resume.take().map_or(exchange, |r| r.origin_exchange);
-                                let raw = std::mem::take(&mut s.raw);
-                                if flags & plane::P_END == 0 {
-                                    s.defer_close = true;
-                                    wire::up_cut(out)?;
-                                }
-                                return self.answered(h, s, origin, raw, out);
-                            }
-                        }
+                } else if self.relay_stream(h, s, out)?
+                    && !s.failed
+                    && (!s.responded || task_awaiting_end)
+                {
+                    // A member may hold its stream open after the answer: the answer ends the call.
+                    let origin = s.sse_resume.take().map_or(exchange, |r| r.origin_exchange);
+                    let raw = std::mem::take(&mut s.raw);
+                    s.relayed_asks.clear();
+                    if flags & plane::P_END == 0 {
+                        s.answered_exchange = Some(exchange);
+                        s.defer_close = true;
+                        wire::up_cut(out)?;
                     }
+                    return self.answered(h, s, origin, raw, out);
                 }
             }
         }
-        let task_awaiting_end = s
-            .task
-            .as_ref()
-            .is_some_and(|t| t.runner && t.live && !t.settling);
         if flags & plane::P_END != 0 && !s.failed && (!s.responded || task_awaiting_end) {
             let raw = std::mem::take(&mut s.raw);
-            if Self::maybe_resume_sse(h, s, exchange, &raw, out)? {
+            let limit_ms = s
+                .admitted
+                .as_ref()
+                .and_then(|a| self.section.servers.get(&*a.entry.server))
+                .map_or(
+                    crate::tools_config::DEFAULT_UPSTREAM_TIMEOUT_MS,
+                    McpServerDefCfg::timeout_ms,
+                );
+            if Self::maybe_resume_sse(h, s, (exchange, limit_ms), &raw, out)? {
                 return Ok(());
             }
             let origin = s.sse_resume.take().map_or(exchange, |r| r.origin_exchange);
+            s.relayed_asks.clear();
             return self.answered(h, s, origin, raw, out);
         }
         Ok(())
     }
 
+    /// Schedule a reconnect to a stream that ended before it carried the answer. `limit_ms` is the call's
+    /// timeout: a member that wants to be left alone for longer cannot answer this call.
     fn maybe_resume_sse(
         h: &Host,
         s: &mut Call,
-        exchange: u32,
+        (exchange, limit_ms): (u32, u64),
         raw: &[u8],
         out: &mut impl Writer,
     ) -> Result<bool, Fail> {
@@ -6018,6 +6313,11 @@ impl Mcp {
         if prev_attempts >= 3 {
             return Ok(false);
         }
+        // The client must wait as long as it is told to, so a longer delay is not shortened to fit.
+        let delay_ms = meta.retry_ms.unwrap_or(0);
+        if delay_ms > limit_ms {
+            return Ok(false);
+        }
         let last_event_id = match meta.last_event_id {
             Some(id) => s.texts.hold(id),
             None => match s.sse_resume {
@@ -6034,7 +6334,6 @@ impl Mcp {
             .and_then(crate::ladder::Ladder::session_id)
             .or_else(|| s.kept.map(|(_, id)| id))
             .or(s.http_session);
-        let delay_ms = meta.retry_ms.unwrap_or(0).min(10_000);
         // The original business POST already returned 200 and opened an SSE stream; a later
         // reconnect failure must never re-initialize or replay the original POST.
         if let Some(climb) = s.ladder.as_mut() {
@@ -6326,14 +6625,15 @@ impl Mcp {
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         let class = crate::client::peer::classify(bytes);
-        if s.output && class.is_some() {
-            return refuse_unscreened(s, out);
-        }
+        let gated = s.output && class.is_some();
         if matches!(
             &class,
             Some(crate::client::peer::ServerMessage::Notification(n))
                 if n.effect() == crate::client::peer::NotificationEffect::RelayProgress
         ) {
+            if gated {
+                return refuse_unscreened(s, out);
+            }
             return relay_message(s, bytes, out);
         }
         let Some(message) = class else {
@@ -6357,8 +6657,11 @@ impl Mcp {
             self.section.servers.get(member),
             s.channel_revision,
         ) {
-            Reaction::Pass => Ok(()),
+            // A reply that goes to the child alone carries nothing to the caller, so there is nothing
+            // for the gate to screen. Anything else the child says would reach the caller.
             Reaction::Reply(reply) => self.channel_write(out, &reply, plane::MSG_TEXT),
+            _ if gated => refuse_unscreened(s, out),
+            Reaction::Pass => Ok(()),
             Reaction::NeedsOwner(id) => {
                 let reply = crate::client::peer::refused(
                     &id,
@@ -6388,8 +6691,10 @@ impl Mcp {
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         if s.sse_ask_reply.take().is_some() {
+            // Busbar is the server on this leg: an accepted reply is 202 with no body, whatever 2xx the
+            // member answered.
             let out_status = if (200..300).contains(&status) {
-                status
+                STATUS_ACCEPTED
             } else {
                 502
             };
@@ -6522,8 +6827,13 @@ impl Mcp {
             Settled::Relay { result, round } => {
                 match self.relay_state(h, s, admitted, &result, round) {
                     Ok(state) => {
+                        // The member was called and answered; the caller's retry is another call.
+                        if let Some(bytes_in) = bytes_in {
+                            self.usage(out, bytes_in)?;
+                        }
                         let body = crate::ask::relayed_result(&admitted.id, &result, &state);
-                        self.publish_ask(h, s, out, PublishAsk::Relay(body))
+                        let line = CallLine::relayed_ask(&admitted.entry);
+                        self.publish_ask(h, s, out, PublishAsk::Relay(body, line))
                     }
                     Err(refusal) => {
                         let refused = crate::call::ask_refused(admitted, &refusal);
@@ -7048,6 +7358,10 @@ mod stdio_greeting_tests;
 mod core_refusal_tests;
 
 #[cfg(test)]
+#[path = "tests/session_flow_tests.rs"]
+pub(crate) mod session_flow_tests;
+
+#[cfg(test)]
 mod listing_page_transport_tests {
     use super::*;
     use crate::ladder::{Answer, Ladder};
@@ -7400,29 +7714,36 @@ mod attempt_head_tests {
     }
 
     #[test]
-    fn demux_list_changed_broadcasts_on_shared_key_and_preserves_resight() {
-        for (method, expected_flags) in [
-            (
-                "notifications/tools/list_changed",
-                plane::DX_RESIGHT | plane::DX_BROADCAST,
-            ),
-            ("notifications/prompts/list_changed", plane::DX_BROADCAST),
-            ("notifications/resources/list_changed", plane::DX_BROADCAST),
-        ] {
+    fn a_list_change_is_recorded_for_its_server_and_only_tools_look_again() {
+        let section = crate::statement::test_support::read_tools_section(
+            br#"{"fs": {"url": "https://mcp.example/fs", "pin": {"mechanism": "unpinned"}}}"#,
+        )
+        .expect("section");
+        let announced = crate::held::Announced::of(
+            section.servers.keys(),
+            &crate::catalogue::Catalogue::build(1, &section),
+        );
+        for (slot, (method, flags)) in [
+            ("notifications/tools/list_changed", plane::DX_RESIGHT),
+            ("notifications/prompts/list_changed", 0),
+            ("notifications/resources/list_changed", 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let before = announced.last();
             let mut out = Reply::new();
-            assert!(demux_list_changed(method, &mut out).unwrap());
+            demux_list_changed(method, &announced, "fs", &mut out).unwrap();
             let mut recs = Records::new(out.as_bytes()).flatten();
             let rec = recs.next().expect("DEMUX");
             assert_eq!(rec.tag, tag::DEMUX);
-            let (head, tail) = rec.pod_tail::<DemuxRec>().unwrap();
-            assert_eq!(head.slot, 0);
-            assert_eq!(head.flags, expected_flags);
-            assert_eq!(tail, crate::held::LIST_CHANGED_SIGNAL_KEY.as_bytes());
-            assert!(recs.next().is_none());
+            let (dx, tail) = rec.pod_tail::<DemuxRec>().unwrap();
+            assert_eq!((dx.slot, dx.flags), (0, flags), "{method}");
+            assert!(tail.is_empty() && recs.next().is_none());
+            let mut heard = [false; 3];
+            heard[slot] = true;
+            assert_eq!(announced.lists_since(before, |_| true), heard, "{method}");
         }
-        let mut out = Reply::new();
-        assert!(!demux_list_changed("notifications/other", &mut out).unwrap());
-        assert!(out.as_bytes().is_empty());
     }
 
     #[test]
@@ -7502,51 +7823,7 @@ mod attempt_head_tests {
     }
 
     #[test]
-    fn single_ask_candidate_target_and_coalesced_head_body_decode() {
-        use busbar_plugin_sdk::types::Slice;
-
-        let target = Target {
-            attempt: 1,
-            flags: 0,
-            protocol: Str::new("mcp"),
-            member: Str::new("fs"),
-            base_path: Str::new("/mcp"),
-            upstream: Str::new("fs"),
-            provider: Str::new("{}"),
-            params: Slice::EMPTY,
-            admission: Bytes::EMPTY,
-        };
-        let mut identity = Reply::new();
-        plane::encode_candidate_target(&mut identity, &target).unwrap();
-
-        let req_without_flag = PlaneReq {
-            route: route::MCP,
-            flags: 0,
-            auth: plane::CALLER_HOLDER,
-            _r: 0,
-            method: Str::new("POST"),
-            path: Str::new("/mcp"),
-            query: Str::EMPTY,
-            headers: Slice::EMPTY,
-            identity: Bytes::new(identity.as_bytes()),
-            request_id: 1,
-            carrier: 0,
-            work: Str::EMPTY,
-            ticket_record: Bytes::EMPTY,
-        };
-        assert!(wire::candidate_target(&req_without_flag).is_none());
-
-        let req_with_flag = PlaneReq {
-            flags: plane::RQ_INLINE_TARGET,
-            ..req_without_flag
-        };
-        let cand = wire::candidate_target(&req_with_flag).expect("CANDIDATE_TARGET");
-        assert_eq!(cand.attempt, 1);
-        assert_eq!(cand.protocol, "mcp");
-        assert_eq!(cand.member, "fs");
-        assert_eq!(cand.base_path, "/mcp");
-        assert_eq!(cand.upstream, "fs");
-
+    fn a_coalesced_head_and_body_are_split() {
         let mut head = Reply::new();
         head.put_pod(generic::H_STATUS, &U32Rec { value: 200, _r: 0 })
             .unwrap();
@@ -7572,13 +7849,7 @@ mod attempt_head_tests {
     }
 
     #[test]
-    fn single_ask_unchanged_markers_and_can_finish_closed_guards() {
-        let mut up = Reply::new();
-        wire::up_body_unchanged(&mut up).unwrap();
-        let up_rec = Records::new(up.as_bytes()).next().unwrap().unwrap();
-        assert_eq!(up_rec.tag, tag::UP_BODY_UNCHANGED);
-        assert!(up_rec.body.is_empty());
-
+    fn an_unchanged_body_is_marked_and_open_work_keeps_the_call_open() {
         let mut cl = Reply::new();
         wire::body_unchanged(&mut cl).unwrap();
         let cl_rec = Records::new(cl.as_bytes()).next().unwrap().unwrap();

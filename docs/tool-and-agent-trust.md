@@ -120,7 +120,8 @@ An upstream's own `notifications/tools/list_changed` is attacker-controlled in b
 content. Busbar reads its *timing* only: an accepted, rate-limited notification marks the server's
 snapshot stale so the **next** call re-verifies against the authoritative `tools/list`. The
 notification's body is never read, and the notification can never itself install, approve or
-promote anything (`busbar-plane-tools`: `client/peer.rs`, `NotificationEffect`).
+promote anything (`busbar-plane-tools`: `client/peer.rs`, `NotificationEffect`). Subscribers are told of it at most once a
+second, and only those granted the server that sent it.
 
 ---
 

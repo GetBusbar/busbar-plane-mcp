@@ -547,7 +547,11 @@ mod reference {
         let view = HealthView {
             name,
             state: derived.word(),
-            serving: derived == State::Approved,
+            // The last verdict of a repeated name governs.
+            serving: failure(sighting).is_none()
+                && items.iter().enumerate().any(|(n, item)| {
+                    item.serves() && items[n + 1..].iter().all(|later| later.item != item.item)
+                }),
             contacted: !matches!(sighting, Sighting::Never),
             failure: failure(sighting),
             observed_tools: observed(sighting),
@@ -676,4 +680,23 @@ fn the_lazily_written_views_are_the_tree_views_bytes() {
             );
         }
     }
+}
+
+/// P2-8: a server that also offers a tool nobody approved goes on serving the approved ones, and the
+/// health view says so while the state asks for a look.
+#[test]
+fn an_unapproved_extra_tool_quarantines_the_state_and_not_the_approved_tools() {
+    let digest = tool_digest("read", "reads a file", &schema());
+    let extra = seen(json!([
+        { "name": "read", "description": "reads a file", "inputSchema": schema() },
+        { "name": "new", "description": "nobody approved this", "inputSchema": schema() }
+    ]));
+    let items = [item("read", "approved", Some(&digest))];
+    let health: Value = busbar_plugin_sdk::json::parse(&health_view("fs", &extra, &items)).unwrap();
+    assert_ne!(health["state"], "approved", "{health}");
+    assert_eq!(health["serving"], true, "{health}");
+    let failed = Sighting::<Observation>::Failed("down".into());
+    let health: Value =
+        busbar_plugin_sdk::json::parse(&health_view("fs", &failed, &items)).unwrap();
+    assert_eq!(health["serving"], false, "{health}");
 }

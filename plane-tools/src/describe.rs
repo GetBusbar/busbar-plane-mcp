@@ -31,10 +31,15 @@ pub(crate) const METHODS: u64 = plane::REQUIRED
     | plane::M_PROBE
     | plane::M_ADMIN;
 
-/// Core may probe members, open channels, and keep a server eligible through sub-threshold failures.
-pub(crate) const FACTS: u64 = plane::FB_PROBES | plane::FB_CHANNEL_OPEN | plane::FB_TRIP_ONLY;
+/// Core may probe members, open channels, and keep a server eligible through sub-threshold failures,
+/// and tells the plane which upstreams exchange tokens as well as which are caller-bound
+/// (`migrate::UpstreamBindings::Resolved`).
+pub(crate) const FACTS: u64 = plane::FB_PROBES
+    | plane::FB_CHANNEL_OPEN
+    | plane::FB_TRIP_ONLY
+    | plane::FB_UPSTREAM_BINDING_FACTS;
 
-/// Interval in seconds for `admin(ADMIN_TICK)` driving line-carrier asks, subscriptions, and keepalives.
+/// How often core ticks the instance, in seconds. Timed line output is written by its own line session.
 pub(crate) const TICK_S: u64 = 1;
 
 /// Transport method bitmask values for `RouteRec.methods`.
@@ -291,7 +296,8 @@ pub(crate) fn count_legacy_unscopable(w: &mut impl Writer, server: &str) -> Resu
     Ok(())
 }
 
-/// Retained for descriptor ABI compatibility until the next breaking ABI bump; `endpoint` is no longer accepted in format-2 settings.
+/// The top-level `mcp:` block, which core copies into the bag; `migrate::lift_endpoint` reads it as
+/// `resource`.
 pub(crate) const ADOPTED_ROOTS: &[(&str, &str)] = &[("mcp", "endpoint")];
 
 /// Routes that receive `canonical_uri` as their settled audience.

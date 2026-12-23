@@ -196,3 +196,33 @@ fn malformed_sampling_is_judged_by_method_before_its_payload() {
         assert_eq!(reply(&bytes)["error"]["data"]["reason"], reason);
     }
 }
+
+/// P1-12: a 2024-11-05 member is answered on its stream: `ping` always, an ask by name whether or
+/// not the server is granted it, and nothing is said to a notification or a response.
+#[test]
+fn a_request_on_a_2024_stream_is_answered_and_never_left_waiting() {
+    let granted = def(r#"{"sampling": true}"#);
+    let reply_to = |message: Value| {
+        crate::child::link_reply(&crate::codec::json(&message), "kid", Some(&granted))
+            .map(|bytes| reply(&bytes))
+    };
+    let pong = reply_to(json!({"jsonrpc": "2.0", "id": 1, "method": "ping"})).expect("a pong");
+    assert_eq!(
+        (&pong["id"], &pong["result"]),
+        (&json!(1), &json!({})),
+        "{pong}"
+    );
+    let refused = reply_to(sampling(json!("s"), 1)).expect("a refusal");
+    assert_eq!(refused["id"], "s");
+    assert_eq!(refused["error"]["data"]["reason"], crate::child::NO_OWNER);
+    let ungranted = reply_to(json!({"jsonrpc": "2.0", "id": 2, "method": "roots/list"}));
+    assert!(ungranted.expect("a refusal").get("error").is_some());
+    let unknown = reply_to(json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}));
+    assert_eq!(unknown.expect("a refusal")["error"]["code"], json!(-32601));
+    for silent in [
+        json!({"jsonrpc": "2.0", "method": "notifications/progress", "params": {}}),
+        json!({"jsonrpc": "2.0", "id": 4, "result": {}}),
+    ] {
+        assert_eq!(reply_to(silent), None);
+    }
+}

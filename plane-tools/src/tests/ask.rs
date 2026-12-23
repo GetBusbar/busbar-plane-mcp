@@ -638,10 +638,7 @@ fn a_minted_state_is_the_stored_records_bytes() {
 #[test]
 fn each_successor_requires_its_issued_keys_and_retains_the_accepted_epoch() {
     let rounds = [
-        round(&[
-            ("approval", crate::tools_config::ASK_ELICITATION),
-            ("locations", crate::tools_config::ASK_ROOTS),
-        ]),
+        round(&[("approval", crate::tools_config::ASK_ELICITATION)]),
         round(&[("workspace", crate::tools_config::ASK_ROOTS)]),
         round(&[("confirmation", crate::tools_config::ASK_ELICITATION)]),
     ];
@@ -673,6 +670,7 @@ fn each_successor_requires_its_issued_keys_and_retains_the_accepted_epoch() {
     );
     assert_eq!(initial.roots_epoch, None);
 
+    // `locations` was never asked for, so it is not carried on.
     let submitted = Raw::of(&json!({"approval": true, "locations": []}));
     let retry = Retry {
         state: Some(&first),
@@ -762,5 +760,41 @@ fn relays_keep_the_epoch_of_the_accepted_operator_roots() {
     assert_eq!(
         decide(&[], 3, &caps(), retry, binding, "d", Some(&mut seal)),
         AskDecision::Relayed(leg, Some(17))
+    );
+}
+
+/// P1-7: leaving one of a round's capabilities undeclared does not skip the ask that needs it.
+#[test]
+fn a_round_with_any_undeclared_capability_is_refused_naming_what_is_missing() {
+    let rounds = vec![round(&[
+        ("ok", crate::tools_config::ASK_ELICITATION),
+        ("root", crate::tools_config::ASK_ROOTS),
+    ])];
+    let ask = |caps: Value| {
+        decide(
+            &rounds,
+            3,
+            &Raw::of(&caps),
+            Retry::default(),
+            bind("k"),
+            "d",
+            None,
+        )
+    };
+    let AskDecision::Refuse(r) = ask(json!({"elicitation": {}})) else {
+        panic!("an ask was left out");
+    };
+    let refusal = r.refusal("fs_confirm", &json!(1));
+    assert_eq!(refusal.code, crate::codec::CODE_MISSING_CLIENT_CAPABILITY);
+    assert_eq!(
+        refusal.data.expect("data").to_value()["requiredCapabilities"],
+        json!({ "roots": {} })
+    );
+    let AskDecision::Refuse(r) = ask(json!({"elicitation": {}, "roots": {}})) else {
+        panic!("without a seal nothing is asked");
+    };
+    assert_ne!(
+        r.refusal("fs_confirm", &json!(1)).code,
+        crate::codec::CODE_MISSING_CLIENT_CAPABILITY
     );
 }

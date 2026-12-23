@@ -92,11 +92,11 @@ Every one of these stops the process. An tools plane that is half-configured is 
 
 | Refusal | Condition | Source |
 |---|---|---|
-| `mcp.canonical_uri is required` | absent or empty | `endpoint.rs` |
-| `… is not an absolute http(s) URI` | not `http://` / `https://` with a non-empty authority | `endpoint.rs` |
-| `… carries a query or fragment` | a `?` or `#` in the **path**, or a `#` in the **origin**. A `?` inside the authority is not tested by this arm — `split_absolute` cuts at the first `/`, so it lands in the origin, and `https://gateway.example.com?x/mcp` boots with that whole string as the audience and `/mcp` as the mount | `endpoint.rs` |
-| `… has no path` | path is empty or `/` — mounting at `/` would claim every path in the deployment | `endpoint.rs` |
-| `… but the MCP endpoint is served only at` `` `/mcp` `` | the path is anything but `/mcp`, trailing slashes aside | `endpoint.rs` |
+| `mcp.canonical_uri is required` | absent or empty | `migrate.rs` |
+| `… is not an absolute http(s) URI` | not `http://` / `https://` with a non-empty authority | `migrate.rs` |
+| `… carries a query or fragment` | a `?` or `#` anywhere in the URI | `migrate.rs` |
+| `… has no path` | path is empty or `/` — mounting at `/` would claim every path in the deployment | `migrate.rs` |
+| `… but the MCP endpoint is served only at` `` `/mcp` `` | the path is anything but `/mcp`, trailing slashes aside | `migrate.rs` |
 | `mcp.authorization_servers[{index}] must be an absolute http(s) URI with a host` | the issuer at the zero-based list index has an invalid HTTP(S) URL | `migrate.rs` |
 
 **There is no MCP-only auth refusal.** Auth is core's and plane-agnostic: the `mcp:` block is judged by the same chain, the same role bindings and the same budgets as every other plane. An empty `auth.chain` is refused for every plane alike ("auth.chain is empty: no verifier, so nobody could be admitted"; BUSBAR-3116, the MCP-only refusal this section used to describe, is retired). To serve callers that present no credential, name it: `auth: { chain: [anonymous] }`. The anonymous caller is then narrowed by `role_bindings.anonymous` exactly as on the models plane: each of its roles must name a scope (`allowed_mcp_servers`, `allowed_pools`, ...), admin scopes and verbs are refused, it sees and calls only the servers its binding grants, and its usage is billed to that binding's budget. See [Anonymous callers](#anonymous-callers-auth-chain-anonymous).
@@ -143,7 +143,7 @@ Naming a server `hooks` or `upstream_credentials` is refused at parse with a mes
 | `allow_private` | bool | no | `false` | Lets this registration's own private, loopback or link-local host be reached. It is judged for this registration alone and widens nothing else; a cloud-metadata address stays refused whatever is written. |
 | `provider` | name of a `providers:` entry | no | absent | The registration takes its connection (url or command, `auth`, `tls`, `allow_private`) from a library entry whose `protocol` is `mcp` (see [Registering a server](#registering-a-server)). Beside it the registration states only this plane's own keys; it may not restate the entry's protocol or credential. |
 | `max_input_required_rounds` | u32 | no | `3` (`tools_config.rs`) | Cap on the rounds of an UPSTREAM's asks Busbar relays to its caller, per dispatch. `0` means never. |
-| `max_caller_ask_rounds` | u32 | no | `3` (`tools_config.rs`) | Cap on rounds Busbar asks ITS OWN CALLER for. `0` is an operator kill switch for every `ask_caller` on this server. |
+| `max_caller_ask_rounds` | u32 | no | `3` (`tools_config.rs`) | Cap on rounds Busbar asks ITS OWN CALLER for. The rounds a task parks for count as well. `0` is an operator kill switch for every `ask_caller` on this server. |
 | `sampling_bounds` | object | no | see below | Input-side bounds on a relayed `sampling/createMessage` ask. An ask past any bound is refused by name (`sampling_bound_exceeded`), never relayed. |
 | `upstream_credentials` | `own` \| `connection` | no. Refused on `stdio` | Legacy section value when supplied. Core otherwise follows the auth binding's style. | `own` uses the core-configured upstream credential or token exchange, when configured. `connection` uses the caller's separately consented OAuth grant through `auth.connection` and requires HTTPS and host connection services. MCP refuses `passthrough` at both levels. |
 | `hooks` | list of bare names | no | `[]` | Adds to `tools.hooks:`. |
@@ -161,7 +161,7 @@ Naming a server `hooks` or `upstream_credentials` is refused at parse with a mes
 | `task_support` | `none` \| `optional` \| `required` | `none` | SEP-2663. `required` refuses a client that did not declare the tasks extension with `-32021` before the handler runs. |
 | `task_ask_caller` | list of rounds | `[]` | The same ask, from INSIDE a task. Requires `task_support` other than `none`. Use a distinct answer key for every question across all rounds, up to 48 keys per task. |
 
-One round of `ask_caller` is a map from a server-assigned key to `{method, params?}`. `method` is one of `elicitation/create`, `sampling/createMessage`, `roots/list`. **`params` is cloned verbatim onto the wire — there is no templating and no substitution**, structurally, so an upstream's value can never flow into a demand Busbar makes in its own name (`tools_config.rs`).
+One round of `ask_caller` is a map from a server-assigned key to `{method, params?}`. `method` is one of `elicitation/create`, `sampling/createMessage`, `roots/list`. **`params` is cloned verbatim onto the wire — there is no templating and no substitution**, structurally, so an upstream's value can never flow into a demand Busbar makes in its own name (`tools_config.rs`). A round is put to a caller only when the caller declares every capability it asks for; otherwise the call is refused and names what is missing. An answer key may be used once across all rounds of a capability: a repeated key refuses boot.
 
 **`sampling_bounds`** (`tools_config.rs`): `max_messages` (default `64`; `0` refused), `max_prompt_bytes` (system prompt plus every message's content, default `65536`; `0` refused), `max_stop_sequences` (default `8`), `max_stop_sequence_bytes` (default `64`), `temperature_min_milli` / `temperature_max_milli` (thousandths, default `0` / `2000`; min above max is refused), and `max_input_response_bytes` (the caller's reply to an ask, with the `requestState` it carries, default `1048576`; `0` refused).
 
@@ -302,7 +302,7 @@ with the explicit compatibility setting; conflicting old/new resource identities
 
 UI resource addresses are opaque, session-specific `ui://busbar/...` mappings. The same
 upstream URI stays separate across members, users, sessions, effective MIME profiles,
-public tool names and approval generations. After a mapping format update, fetch its
+public tool names and approval generations. An address lasts an hour and is renewed each time its tool is called or it is read. After a mapping format update, fetch its
 tool listing or tool reply again to obtain the current address. Dynamic reads use MCP
 `resources/read` through the member's governed per-user connection. The gateway checks
 the caller's grants for the mapped server and public tool, and the underlying tool's trust
@@ -443,7 +443,7 @@ The **dispatch** (`tools/call`) is admitted in order — the name and its length
 | the server has not been verified yet | `403` | `pending` |
 | the upstream offers an approved tool at a different digest, or the server is quarantined | `403` | `quarantined` |
 | any other distrust | `403` | `not_serving` |
-| an argument names a URL or host the argument guard refuses (`argguard.rs`) | `403`, `-32000` | `tool_argument_refused` |
+| an argument names a URL or host the argument guard refuses, one that cannot be resolved included (`argguard.rs`) | `403`, `-32000` | `tool_argument_refused` |
 
 An unreachable server or malformed live listing prevents dispatch and returns HTTP `502`
 with reason `upstream_failed`.
@@ -474,14 +474,14 @@ MCP is one dialect with dated revisions, and the plane speaks four of them, inbo
 | `2026-07-28` | nothing: every request is whole | none | required | `POST /mcp` only |
 | `2025-11-25` | `initialize` | yes | required | `POST /mcp`, plus the session's `GET` stream and `DELETE` |
 | `2025-06-18` | `initialize` | yes | required | `POST /mcp`, plus the session's `GET` stream and `DELETE` |
-| `2024-11-05` | `initialize` | yes | none | an event stream (`GET /mcp`) whose first event names the address messages are POSTed to |
+| `2024-11-05` | `initialize` | yes | none | an event stream (`GET /mcp`) whose first event names the address messages are POSTed to. It carries no resource updates, so `initialize` declares no `resources.subscribe` |
 
-`2025-03-26` is not implemented: it is the only revision that allows batched bodies, and a client that asks for it in `initialize` is answered with `2025-11-25`, the latest session revision, which the spec's negotiation rule permits. Session initialization requires `protocolVersion`, `capabilities` and the client implementation’s `name` and `version`. A client requesting `2024-11-05` directly on the Streamable HTTP endpoint receives HTTP 400 so it can open the legacy GET stream and initialize on its announced message address. Session streams of `2025-11-25` and `2025-06-18` resume after `Last-Event-ID`.
+`2025-03-26` is not implemented: it is the only revision that allows batched bodies, and a client that asks for it in `initialize` is answered with `2025-11-25`, the latest session revision, which the spec's negotiation rule permits. Session initialization requires `protocolVersion`, `capabilities` and the client implementation’s `name` and `version`. A client requesting `2024-11-05` directly on the Streamable HTTP endpoint receives HTTP 400 so it can open the legacy GET stream and initialize on its announced message address. Session streams of `2025-11-25` and `2025-06-18` resume after `Last-Event-ID`, and a resumed stream continues the numbering of the one it replaces. `initialize` is answered once the session is stored: `503` when it could not be. `DELETE` answers `404` only for a session that is not there, and `503` when the store could not end it.
 
 **The stateless revision (`2026-07-28`, SEP-2243/SEP-2575):**
 
 - **No `initialize` handshake and no protocol session.** Every request is self-describing, carrying its protocol version and the client's capabilities in `params._meta`.
-- **The server-to-client channel is a method**: `subscriptions/listen` is an ordinary POST whose response is a long-lived stream of notifications (`subscribe.rs`). A principal admitted through `auth.role_bindings` keeps its subscription for as long as a binding still grants it: removing the binding, or narrowing it to no pools, ends the stream with `identity_not_live` on the next frame, and a changed pool or group applies from that frame on.
+- **The server-to-client channel is a method**: `subscriptions/listen` is an ordinary POST whose response is a long-lived stream of notifications (`subscribe.rs`). A principal admitted through `auth.role_bindings` keeps its subscription for as long as a binding still grants it: removing the binding, or narrowing it to no pools, ends the stream with `identity_not_live` on the next frame, and a changed pool or group applies from that frame on. Each stream takes one step a second: it tells of every accepted URI and list that changed since the last one, and only of servers the caller is granted.
 - **`Mcp-Method` mirrors the body's `method` on every request**, and `Mcp-Name` mirrors the target name on `tools/call`, `resources/read` and `prompts/get`. Both are required. A header that disagrees with the body is `400` with `-32020`, because a proxy routing on the header while the server executes the body is a request-smuggling primitive.
 - **`MCP-Protocol-Version` must equal the body `_meta` protocol version** — same `-32020` on mismatch. A `_meta` that is absent or incomplete is a *different* failure and answers `-32602` with `400`: that is a defect in the request's own params, not two readings of one request disagreeing.
 
@@ -503,7 +503,7 @@ The identity is **frozen for the life of the session**: a key revoked mid-sessio
 
 Busbar's log stream is always stderr, so stdout carries the MCP channel and nothing else (`busbar_kernel::observability::init_logging`).
 
-`--stdio` requires the plane instance that serves the line route (the `mcp:` block, for the tools plane). Two live asks and one round cap are transport-local belts: a 30-second timeout on one live ask, and a cap of 8 live MRTR rounds per request on top of the operator's own `max_caller_ask_rounds` (`line.rs`).
+`--stdio` requires the plane instance that serves the line route (the `mcp:` block, for the tools plane). Two transport-local belts bound live asks: a 30-second timeout on one ask, after which the original `input_required` result is written as the answer, and a cap of 8 live MRTR rounds per request on top of the operator's own `max_caller_ask_rounds` (`line.rs`). `subscriptions/listen` works as it does over HTTP, one notification a line, until `notifications/cancelled` names its request.
 
 ### Outbound: `transport: streamable_http`
 
@@ -598,7 +598,7 @@ and explicitly reapprove a tool whose definition drifted.
 |---|---|---|
 | `connect` operation under the kind-instance admin mount | mutation | **Reaches the network.** Fetches the upstream's live tool list, re-hashes it, records the observation, and audits whatever it found. It does **not** approve anything — adopting what was seen is a separate, explicit act, precisely so a poisoned capability list cannot be adopted by the same call that fetched it. |
 | Instance trust changes view | read | The trust view, computed from the last observation. Contacts nothing; safe to poll. |
-| Instance health view | read | Can Busbar use this server right now, and if not, why. Contacts nothing. |
+| Instance health view | read | Can Busbar use this server right now, and if not, why. `serving` is true while the last look succeeded and at least one approved tool is served, even when `state` is `quarantined` because the server offers a tool nobody approved. Contacts nothing. |
 
 The plane states these verbs and their OpenAPI fragment (`door.rs`, `ADMIN_OPENAPI`); the admin API mounts them (`crates/busbar-core-admin/src/v1/json/mod.rs`) and the shared sequence is `crates/busbar-core-admin/src/planeverbs.rs`. `connect` is audited; the two reads are not. A registration missing from either the catalogue or config answers the same `404` — two answers a caller could tell apart would be an existence oracle.
 
@@ -712,11 +712,11 @@ the separately consented OAuth grant for that verified caller. MCP refuses `pass
 
 **In-band input requests go to the caller.** An upstream can return an `input_required` result from a call Busbar made. `grants.{sampling,elicitation,roots}` decides whether that server may put the ask to your callers at all — every kind the ask names must be granted, or the call is refused (`ask_ungranted`). A granted ask reaches the caller with the upstream's `inputRequests` exactly as sent, under Busbar's own sealed `requestState`, which nests the upstream's state and binds it to that caller, that call (tool and arguments) and the server that asked. The caller's retry is a new request with its own admission: the state is checked and spent once, the call goes back to that same server and no other, and the caller's `inputResponses` and the upstream's own state are handed to it verbatim. Busbar only declares a capability upstream that both the grant and the caller declare. A result that still carries an ask after the relay decision is refused (`ask_not_proxied`). Busbar's own `ask_caller:` rounds are resolved first, as before (`call.rs`, `ask.rs`).
 
-The same rule holds where there is no request waiting to carry the ask back. **Inside a task** (SEP-2663), an upstream's ask parks the task `input_required` with the upstream's `inputRequests` verbatim, under Busbar's sealed state (bound to the caller, the tool and the server that asked, nesting the upstream's own); `tasks/get` shows the asks and `tasks/update` answers them. Once every key is answered the task continues as a new unit: the call goes back to that same server with the caller's answers and the upstream's state, verbatim, and the state is spent once. The answers never become tool arguments (`door_tasks.rs`).
+The same rule holds where there is no request waiting to carry the ask back. **Inside a task** (SEP-2663), an upstream's ask parks the task `input_required` with the upstream's `inputRequests` verbatim, under Busbar's sealed state (bound to the caller, the tool and the server that asked, nesting the upstream's own); `tasks/get` shows the asks and `tasks/update` answers them. Once every key is answered the task continues as a new unit: the call goes back to that same server with the caller's answers and the upstream's state, verbatim, and the state is spent once. The answers never become tool arguments (`door_tasks.rs`). The answers a task holds are bounded at 230,400 bytes in all; a larger update is refused and the task keeps waiting.
 
 **Interactive requests from a stdio child.** A stateless child can return `input_required` in its tool result. Busbar checks the requested inputs, seals the member’s state, and sends the caller’s answers in a subsequent `tools/call`. Line callers can receive these in-band asks as live requests.
 
-A standalone `sampling/createMessage`, `elicitation/create`, or `roots/list` on a child’s input stream requires a reply on the original command attachment. A later HTTP request or reply line has its own admission. The host exposes no authenticated transfer of the original outstanding request. Busbar returns `-32001` with `child_continuation_unavailable` under the child’s request ID for an otherwise granted standalone ask and keeps the ordinary tool call open. A task commits a terminal failure. Ungranted asks, sampling bounds, and `ping` retain their own responses. Busbar omits standalone interactive capabilities from session initialization. Old native child continuation handles receive a refusal before redemption or member dispatch. Supporting them requires a host handoff that binds the live original admission, command attachment and pending request, and consumes the caller-authorized reply once.
+A standalone `sampling/createMessage`, `elicitation/create`, or `roots/list` on a child’s input stream requires a reply on the original command attachment. A later HTTP request or reply line has its own admission. The host exposes no authenticated transfer of the original outstanding request. Busbar returns `-32001` with `child_continuation_unavailable` under the child’s request ID for an otherwise granted standalone ask and keeps the ordinary tool call open. A task commits a terminal failure. Ungranted asks, sampling bounds, and `ping` retain their own responses. Busbar omits standalone interactive capabilities from session initialization. A member that speaks only the 2024-11-05 transport is answered the same way on its event stream: `ping` is replied to, and every interactive request is refused. Old native child continuation handles receive a refusal before redemption or member dispatch. Supporting them requires a host handoff that binds the live original admission, command attachment and pending request, and consumes the caller-authorized reply once.
 
 ---
 

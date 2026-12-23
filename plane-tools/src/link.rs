@@ -7,8 +7,8 @@
 //! answer arrives as a `message` event on that stream, not in the POST's response. This is the climb for that
 //! member, one call per link: hold the stream (a GET core keeps open as the session's channel, `CHANNEL` on
 //! [`LINK`] with SSE framing: core delivers each event as a message, a named one as `event: <name>\ndata: <data>`),
-//! read the address (refused when it names another origin than the
-//! registered one: busbar's credential never follows it), POST `initialize`, read its answer from the stream,
+//! read the address (its path and query alone, on the
+//! registered origin: busbar's credential never follows it anywhere else), POST `initialize`, read its answer from the stream,
 //! POST `notifications/initialized`, POST the call lowered, read the call's answer from the stream; the channel is let go when the session ends.
 //! Each POST is one upstream exchange core carries (`UP_NEW`), one at a time while the channel stays held: the
 //! credential, the pin and the dial are core's on every one, the held GET's included. Pure: it reads what each exchange answered and
@@ -47,8 +47,34 @@ pub(crate) fn is_channel_key(key: &str) -> bool {
     key.starts_with(CHANNEL_KEY_PREFIX)
 }
 
-/// The origin an address is resolved against: only its path and query leave this module.
+/// The first exchange number of the replies to a member's own requests, clear of every other the call
+/// sends (a listing's pages count up from a small base).
+const REPLY_BASE: u32 = 1 << 20;
+
+/// The most of a member's own requests one link answers.
+const REPLIES_MAX: u32 = 32;
+
+/// The origin a path is resolved against: only the path and query leave this module.
 const PLACEHOLDER_ORIGIN: &str = "https://upstream.invalid";
+
+/// The path and query of the message address `data` names, resolved against the endpoint's own path
+/// `target`. Core keeps the member's origin to itself and sends every one of them there, so an
+/// absolute address gives up its origin here: the credential goes to the registered origin alone,
+/// whichever the stream named.
+fn message_path(target: &str, data: &str) -> Option<String> {
+    let base = match url::Url::parse(data.trim()) {
+        Ok(absolute) => absolute.origin().ascii_serialization(),
+        Err(_) => crate::cold::owned!("{PLACEHOLDER_ORIGIN}"),
+    };
+    let address = compat::message_address(&crate::cold::owned!("{base}{target}"), data).ok()?;
+    let parsed = url::Url::parse(&address).ok()?;
+    let mut path = crate::cold::owned!("{}", parsed.path());
+    if let Some(query) = parsed.query() {
+        path.push('?');
+        path.push_str(query);
+    }
+    busbar_plugin_sdk::plane::origin_path_ok(path.as_bytes()).then_some(path)
+}
 
 /// What an answer moves the link to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -143,11 +169,12 @@ pub(crate) struct Link {
     notices: Notices,
     /// The POST whose acknowledgement may still affect this stage, with its own response head.
     pending_post: Option<(u32, u32)>,
-    /// The `endpoint` event named its address as a path (`/messages?...`): a path on the ENDPOINT'S ORIGIN, so
-    /// every message is stated origin-relative (`UP_ORIGIN_PATH`, plane revision 2) and core sends it there,
-    /// never under the member's url (which such a server answers 405). Any other address it named (relative)
-    /// joins under the member's url, as before.
+    /// The `endpoint` event was read: its address is a path on the ENDPOINT'S ORIGIN, so every message is
+    /// stated origin-relative (`UP_ORIGIN_PATH`, plane revision 2) and core sends it there, never under the
+    /// member's url (which such a server answers 405).
     origin: bool,
+    /// How many of the member's own requests were answered.
+    replies: u32,
 }
 
 /// One POST of the link on `exchange`: `origin` = its target is a path on the member's origin (see
@@ -224,6 +251,7 @@ impl Link {
             notices: Notices::default(),
             pending_post: None,
             origin: false,
+            replies: 0,
         }
     }
 
@@ -342,32 +370,11 @@ impl Link {
     fn event<'a>(&mut self, name: Option<&str>, data: &'a str) -> LinkStep<'a> {
         match self.stage {
             Stage::Opening if name == Some("endpoint") => {
-                // The address field is the working buffer: the base first, then the endpoint's path and query.
-                self.address.clear();
-                let _ = std::fmt::Write::write_fmt(
-                    &mut self.address,
-                    format_args!("{PLACEHOLDER_ORIGIN}{}", self.template.target),
-                );
-                let Some(parsed) = compat::message_address(&self.address, data)
-                    .ok()
-                    .and_then(|address| url::Url::parse(&address).ok())
-                else {
+                let Some(address) = message_path(&self.template.target, data) else {
                     return self.end(LinkStep::Abandon);
                 };
-                // A path names the endpoint's origin (`message_address` refused `//` and a backslash): it is
-                // stated origin-relative, so it must be of the one form core sends (`origin_path_ok`); an address
-                // core would refuse is never posted to.
-                let origin = data.trim().starts_with('/');
-                self.address.clear();
-                self.address.push_str(parsed.path());
-                if let Some(query) = parsed.query() {
-                    self.address.push('?');
-                    self.address.push_str(query);
-                }
-                if origin && !busbar_plugin_sdk::plane::origin_path_ok(self.address.as_bytes()) {
-                    return self.end(LinkStep::Abandon);
-                }
-                self.origin = origin;
+                self.address = address;
+                self.origin = true;
                 self.stage = Stage::Initializing;
                 self.pending_post = Some((ladder::exchange::INITIALIZE, 0));
                 let mut request = OutboundRequest::default();
@@ -407,7 +414,10 @@ impl Link {
                     }
                     // Another message (not initialize's answer), or an answer that is not an offer.
                     None if self.answers_initialize(data) => self.end(LinkStep::Abandon),
-                    None => LinkStep::Wait,
+                    None => {
+                        self.note_request(data);
+                        LinkStep::Wait
+                    }
                 }
             }
             Stage::Calling
@@ -432,8 +442,46 @@ impl Link {
                 self.notices.push(data.as_bytes());
                 LinkStep::Wait
             }
+            // The member may ask at any time (`ping` above all), whatever the link is doing.
+            Stage::Notifying | Stage::Held if name.is_none() || name == Some("message") => {
+                self.note_request(data);
+                LinkStep::Wait
+            }
             _ => LinkStep::Wait,
         }
+    }
+
+    /// Keep `data` with the notices when it is a request: it is owed a reply ([`Link::reply`]).
+    fn note_request(&mut self, data: &str) {
+        let bytes = data.as_bytes();
+        if bytes.len() <= crate::call::PROGRESS_FRAME_MAX
+            && u32::try_from(self.notices.len()).is_ok_and(|n| n < REPLIES_MAX)
+            && crate::codec::wire_json::valid(bytes)
+            && crate::codec::wire_json::at(bytes, "/method").is_some()
+            && crate::codec::wire_json::at(bytes, "/id").is_some()
+        {
+            self.notices.push(bytes);
+        }
+    }
+
+    /// The POST that answers one of the member's own requests with `body`, on an exchange of its own:
+    /// nothing of the link waits on it. `None` when the link has no address left to answer on.
+    pub(crate) fn reply(&mut self, body: Vec<u8>) -> Option<Exchange> {
+        if self.address.is_empty() || self.over() || self.replies >= REPLIES_MAX {
+            return None;
+        }
+        let exchange = REPLY_BASE + self.replies;
+        self.replies += 1;
+        let mut request = OutboundRequest::default();
+        compat::session_envelope(
+            &mut request,
+            &self.template,
+            &self.address,
+            body,
+            Some(Revision::R2024_11_05),
+            None,
+        );
+        Some(post(exchange, request, self.origin))
     }
 
     /// Whether `data` is a JSON-RPC answer to busbar's `initialize` that is not an offer busbar can speak.

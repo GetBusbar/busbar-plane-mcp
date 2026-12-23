@@ -36,7 +36,6 @@ session.rs	codec
 session/flows.rs	adapt
 session/flows.rs	client::jsonrpc
 session/flows.rs	codec
-session/streams.rs	codec
 sessions.rs	adapt
 sessions.rs	codec
 stream_quota.rs	codec

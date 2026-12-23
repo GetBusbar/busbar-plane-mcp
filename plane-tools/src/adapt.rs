@@ -543,7 +543,7 @@ pub(crate) fn initialize_result(
         prompts: group("prompts"),
         resources: has("resources").then_some(ResourcesGroup {
             list_changed: false,
-            subscribe: true,
+            subscribe: revision != Revision::R2024_11_05,
         }),
         tools: group("tools"),
     };

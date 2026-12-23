@@ -2,9 +2,9 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! Session GET streams renew their authorization before delivering retained or live resource events.
-//! The host exposes one physical signal registration. A modern GET keeps its initial resource key
-//! for its lifetime; the 2024 stream uses its registration for its RPC mailbox.
-//! A live resource carries an ID only after the store confirms its append and prune and the session
+//! A modern GET reads what upstreams announced ([`crate::held::Announced`]) against its session's
+//! current subscriptions at each refresh; the 2024 stream uses its registration for its RPC mailbox.
+//! Live updates carry an ID only after the store confirms their append and prune and the session
 //! still authorizes delivery. An unavailable store leaves subsequent updates on this GET id-less.
 
 use std::collections::BTreeMap;
@@ -25,12 +25,15 @@ use crate::Mcp;
 const TICK_NS: u64 = 1_000_000_000;
 /// Retention checks start above ordinary commits, idle renewals, heartbeats, and Apps cache maintenance.
 const RESERVED_CHECKS: u32 = super::APPS_CACHE_CHECK;
+/// The highest event number a caller may resume from. Its stream numbers on from there, and each
+/// number is also a commit's 32-bit check; a cursor past it gets a stream of its own.
+const RESUME_MAX: u64 = 1 << 31;
 
 #[derive(Debug)]
 enum Retention {
     Ready,
     Awaiting {
-        resource: held::Resource,
+        resources: Vec<held::Resource>,
         stamp: Stamp,
         check: u32,
     },
@@ -39,14 +42,16 @@ enum Retention {
 
 #[derive(Debug)]
 struct Stamp {
+    /// The first resource's number; the rest follow in order.
     number: u64,
     /// Stop waiting after one keepalive interval, well inside the record's five-minute TTL.
     deadline_ns: u64,
 }
 
+/// Updates retained by one transaction and delivered together.
 #[derive(Debug)]
 struct Update {
-    resource: held::Resource,
+    resources: Vec<held::Resource>,
     /// Present only after the host applied the corresponding retention transaction.
     saved: Option<Stamp>,
 }
@@ -70,22 +75,28 @@ impl HeldCall {
         &self,
         scratch: &mut Vec<u8>,
         out: &mut Out<'_>,
-        resource: &held::Resource,
-        n: u64,
-        gone: Option<u64>,
+        resources: &[held::Resource],
+        first: u64,
         check: u32,
     ) -> Result<(), Fail> {
         let nonce = &self.held.nonce;
         crate::commit_writer::with_writer(scratch, |writer| {
-            let key = held::event_key(&self.id, nonce, n);
-            writer.put(
-                format_args!("{key}"),
-                &resource.encode(),
-                held::REPLAY_TTL_S,
-            )?;
-            if let Some(old) = gone {
-                let key = held::event_key(&self.id, nonce, old);
-                writer.del(format_args!("{key}"))?;
+            // A resumed stream continues its nonce, so the stream it replaces must not write over it.
+            for (n, _) in (first..).zip(resources) {
+                let key = held::event_key(&self.id, nonce, n);
+                writer.pred_absent(format_args!("{key}"))?;
+            }
+            for (n, resource) in (first..).zip(resources) {
+                let key = held::event_key(&self.id, nonce, n);
+                writer.put(
+                    format_args!("{key}"),
+                    &resource.encode(),
+                    held::REPLAY_TTL_S,
+                )?;
+                if let Some(old) = held::outlived(n) {
+                    let key = held::event_key(&self.id, nonce, old);
+                    writer.del(format_args!("{key}"))?;
+                }
             }
             writer.finish(out, check)
         })
@@ -97,35 +108,33 @@ impl HeldCall {
         scratch: &mut Vec<u8>,
         out: &mut Out<'_>,
         update: Update,
+        allowed: impl Fn(&held::Resource) -> bool,
     ) -> Result<(), Fail> {
-        let id = if let Some(stamp) = update.saved {
+        let first = if let Some(stamp) = update.saved {
             if now < stamp.deadline_ns {
-                Some((self.held.nonce.as_str(), stamp.number))
+                Some(stamp.number)
             } else {
                 self.retention = Retention::Unavailable;
                 None
             }
         } else {
             if matches!(self.retention, Retention::Ready) {
-                let Some((n, gone)) = self.held.stamp() else {
-                    self.closed = true;
-                    return end(out);
-                };
-                let Some(check) = u32::try_from(n)
-                    .ok()
-                    .and_then(|n| n.checked_add(RESERVED_CHECKS))
-                else {
+                let number = self.held.stamp(update.resources.len());
+                let Some((number, check)) = number.and_then(|number| {
+                    let check = u32::try_from(number).ok()?;
+                    Some((number, check.checked_add(RESERVED_CHECKS)?))
+                }) else {
                     self.closed = true;
                     return end(out);
                 };
                 if self
-                    .retain(scratch, out, &update.resource, n, gone, check)
+                    .retain(scratch, out, &update.resources, number, check)
                     .is_ok()
                 {
                     self.retention = Retention::Awaiting {
-                        resource: update.resource,
+                        resources: update.resources,
                         stamp: Stamp {
-                            number: n,
+                            number,
                             deadline_ns: now.saturating_add(crate::subscribe::KEEPALIVE_NS),
                         },
                         check,
@@ -136,14 +145,19 @@ impl HeldCall {
             }
             None
         };
-        wire::body(out, &update.resource.event_bytes(id))?;
+        for (offset, resource) in (0u64..).zip(&update.resources) {
+            if allowed(resource) {
+                let id = first.map(|n| (self.held.nonce.as_str(), n.saturating_add(offset)));
+                wire::body(out, &resource.event_bytes(id))?;
+            }
+        }
         self.held.wrote(now);
         Ok(())
     }
 }
 
 impl Retention {
-    /// Reauthorize the saved resource before releasing it. An uncertain write disables IDs for this GET.
+    /// Reauthorize the saved resources before releasing them. An uncertain write disables IDs for this GET.
     fn completed(&mut self, now: u64, flags: u32, bytes: &[u8]) -> Option<Update> {
         let Retention::Awaiting { stamp, check, .. } = &*self else {
             return None;
@@ -159,13 +173,13 @@ impl Retention {
             Retention::Unavailable
         };
         let Retention::Awaiting {
-            resource, stamp, ..
+            resources, stamp, ..
         } = std::mem::replace(self, next)
         else {
             return None;
         };
         Some(Update {
-            resource,
+            resources,
             saved: applied.then_some(stamp),
         })
     }
@@ -198,9 +212,11 @@ struct Round {
     renewal: Option<Vec<u8>>,
     subs: Option<sessions::Subs>,
     update: Option<Update>,
+    /// The latest announcement when this round's permission was asked for.
+    upto: u64,
 }
 
-fn lookup_rows(bytes: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+pub(super) fn lookup_rows(bytes: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
     Records::new(bytes).flatten().filter_map(|hit| {
         if hit.tag != tag::LOOKUP_HIT {
             return None;
@@ -299,21 +315,24 @@ impl Mcp {
             let refusal = self.streams.refusal_for(&s.principal, None);
             return s.direct(out, refusal.status, &refusal.body());
         };
-        let replay_from = s.field("last-event-id").and_then(held::parse_event_id);
-        let nonce = sessions::hex(&h.random::<16>().map_err(|_| Fail::unsupported())?);
-        if replay_from.as_ref().is_some_and(|(old, _)| old == &nonce) {
-            return Err(Fail::unsupported());
-        }
-        if let Some((nonce, _)) = &replay_from {
+        let replay_from = s
+            .field("last-event-id")
+            .and_then(held::parse_event_id)
+            .filter(|(_, last)| *last < RESUME_MAX);
+        // A resumed stream is the one its cursor names, so that cursor outlives another disconnection.
+        let nonce = if let Some((nonce, _)) = &replay_from {
             wire::lookup_prefix_caller(
                 out,
                 &held::replay_prefix(id, nonce),
                 held::REPLAY_MAX as u32,
             )?;
-        }
+            crate::cold::owned!("{nonce}")
+        } else {
+            sessions::hex(&h.random::<16>().map_err(|_| Fail::unsupported())?)
+        };
         let reading_replay = replay_from.is_some();
         s.hold = Some(HeldCall {
-            held: Held::new(slot, h.mono_ns(), nonce),
+            held: Held::new(slot, h.mono_ns(), nonce, self.announced.last()),
             id: crate::cold::text(id),
             closed: false,
             revision: Some(revision),
@@ -337,7 +356,7 @@ impl Mcp {
         now_ns: u64,
     ) {
         s.hold = Some(HeldCall {
-            held: Held::new(slot, now_ns, String::new()),
+            held: Held::new(slot, now_ns, String::new(), 0),
             id,
             closed: false,
             revision: None,
@@ -348,7 +367,8 @@ impl Mcp {
         });
     }
 
-    /// Snapshot pending input first. Signals received during a refresh wait for the next one.
+    /// Ask again for the session and its grants. What is announced meanwhile is heard again by the
+    /// next refresh.
     fn stream_refresh(
         &self,
         s: &mut Call,
@@ -359,7 +379,7 @@ impl Mcp {
             return Ok(());
         };
         let subs = if hc.revision.is_none() {
-            // The sole registration is its mailbox. This stream has no attributable resource input.
+            // This revision's sessions subscribe to nothing: the stream carries its mailbox alone.
             Some(sessions::Subs::default())
         } else {
             wire::lookup_caller_at(
@@ -372,12 +392,8 @@ impl Mcp {
         hc.round = Some(Round {
             renewal: None,
             subs,
-            update: completed.or_else(|| {
-                hc.held.pending().map(|resource| Update {
-                    resource,
-                    saved: None,
-                })
-            }),
+            update: completed,
+            upto: self.announced.last(),
         });
         self.reask(s, out, false)
     }
@@ -418,12 +434,6 @@ impl Mcp {
         let Some(hc) = s.hold.as_mut() else {
             return Ok(());
         };
-        if !legacy && flags & (plane::P_SIGNAL | plane::P_TEXT) == (plane::P_SIGNAL | plane::P_TEXT)
-        {
-            if let Some(uri) = heard_uri(bytes) {
-                hc.held.hear(&uri);
-            }
-        }
         let now = h.mono_ns();
         if !legacy && flags & plane::P_TIMER != 0 {
             wire::wake_at(out, now.saturating_add(TICK_NS))?;
@@ -441,7 +451,10 @@ impl Mcp {
         if !legacy && flags & plane::P_LOOKUP != 0 {
             if let Some((nonce, after)) = hc.replay_from.take() {
                 let prefix = held::replay_prefix(&hc.id, &nonce);
-                hc.replay = Some((nonce, held::replayed(lookup_rows(bytes), &prefix, after)));
+                let replay = held::replayed(lookup_rows(bytes), &prefix, after);
+                hc.held
+                    .resume(replay.last_key_value().map_or(after, |(last, _)| *last));
+                hc.replay = Some((nonce, replay));
                 return self.stream_refresh(s, out, None);
             }
             if let Some(round) = hc.round.as_mut().filter(|r| r.subs.is_none()) {
@@ -482,6 +495,7 @@ impl Mcp {
             renewal,
             subs: Some(subs),
             update,
+            upto,
         }) = hc.round.take_if(|r| r.subs.is_some())
         else {
             return Ok(());
@@ -500,13 +514,8 @@ impl Mcp {
         if hc.revision.is_some() {
             let watchable = self.watchable(&s.entitled);
             if !s.responded {
-                let key = hc.held.register(&subs, &watchable);
                 wire::respond_stream(out)?;
-                wire::detach(
-                    out,
-                    sessions::SESSION_TTL_S,
-                    key.as_deref().unwrap_or(&hc.id),
-                )?;
+                wire::detach(out, sessions::SESSION_TTL_S, &hc.id)?;
                 wire::wake_at(out, now.saturating_add(TICK_NS))?;
                 s.stage = Stage::Answered;
                 s.responded = true;
@@ -519,11 +528,25 @@ impl Mcp {
                     }
                 }
             }
-            if let Some(update) = update.filter(|u| u.resource.allowed(&subs, &watchable)) {
-                hc.live(now, &mut s.scratch, out, update)?;
-                if hc.closed {
-                    return Ok(());
+            let allowed = |resource: &held::Resource| resource.allowed(&subs, &watchable);
+            hc.held.gather(&self.announced, &subs, &watchable, upto);
+            if let Some(update) = update {
+                hc.live(now, &mut s.scratch, out, update, allowed)?;
+            }
+            // One retention at a time: the rest waits for its receipt.
+            while !hc.closed && !matches!(hc.retention, Retention::Awaiting { .. }) {
+                let resources = hc.held.batch();
+                if resources.is_empty() {
+                    break;
                 }
+                let update = Update {
+                    resources,
+                    saved: None,
+                };
+                hc.live(now, &mut s.scratch, out, update, allowed)?;
+            }
+            if hc.closed {
+                return Ok(());
             }
         }
         if hc.held.keepalive_due(now) {
@@ -536,14 +559,6 @@ impl Mcp {
         }
         Ok(())
     }
-}
-
-pub(super) fn heard_uri(bytes: &[u8]) -> Option<std::borrow::Cow<'_, str>> {
-    if !crate::codec::wire_json::valid(bytes) {
-        return None;
-    }
-    let uri = crate::codec::wire_json::at(bytes, "/params/uri")?;
-    crate::codec::wire_json::text(bytes, uri)
 }
 
 fn end(out: &mut Out<'_>) -> Result<(), Fail> {
@@ -579,10 +594,11 @@ mod retention_tests {
     }
 
     fn awaiting() -> Retention {
-        let subs = sessions::Subs::of(&["file:///a"]);
-        let grants = BTreeMap::from([("file:///a".to_owned(), Some("fs".to_owned()))]);
+        let prefix = held::replay_prefix("s1", "n");
+        let key = format!("{prefix}{:020}", 1);
+        let rows = [(key.as_bytes(), b"\x01fs\nfile:///a".as_slice())];
         Retention::Awaiting {
-            resource: held::Resource::first(&subs, &grants).unwrap(),
+            resources: held::replayed(rows, &prefix, 0).into_values().collect(),
             stamp: Stamp {
                 number: 1,
                 deadline_ns: 100,
@@ -616,7 +632,3 @@ mod retention_tests {
         assert!(uncertain.saved.is_none());
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/heard_uri_tests.rs"]
-mod heard_uri_tests;

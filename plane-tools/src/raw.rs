@@ -3,6 +3,7 @@
 
 //! Canonical compact JSON value stored as written UTF-8 bytes and serialized directly.
 
+use std::cell::Cell;
 use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -103,20 +104,46 @@ pub(crate) struct RawJson<'a>(pub(crate) &'a [u8]);
 
 impl Serialize for RawJson<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serialize_raw_json(self.0, serializer, 0)
+        use serde::ser::Error as _;
+
+        let bytes = self.0.trim_ascii();
+        let end = Cell::new(0);
+        let written = serialize_raw_json(bytes, 0, &end, serializer, 0)?;
+        if end.get() != bytes.len() {
+            return Err(S::Error::custom("trailing bytes after JSON value"));
+        }
+        Ok(written)
     }
 }
 
-struct NestedRawJson<'a>(&'a [u8], usize);
+/// The value at `start` of a larger document. Serializing it sets `end` to one past it, so the
+/// container holding it goes on from there instead of scanning the value again at every level.
+struct NestedRawJson<'a, 'c> {
+    bytes: &'a [u8],
+    start: usize,
+    end: &'c Cell<usize>,
+    depth: usize,
+}
 
-impl Serialize for NestedRawJson<'_> {
+impl Serialize for NestedRawJson<'_, '_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serialize_raw_json(self.0, serializer, self.1)
+        serialize_raw_json(self.bytes, self.start, self.end, serializer, self.depth)
+    }
+}
+
+/// One past the value at `start`: where its serialization left `end`, or a scan when the serializer
+/// did not read the value.
+fn past_value(bytes: &[u8], start: usize, end: &Cell<usize>) -> Option<usize> {
+    match end.get() {
+        read if read > start => Some(read),
+        _ => busbar_plugin_sdk::spans::value_end(bytes, start),
     }
 }
 
 fn serialize_raw_json<S: Serializer>(
-    bytes: &[u8],
+    document: &[u8],
+    start: usize,
+    end: &Cell<usize>,
     serializer: S,
     depth: usize,
 ) -> Result<S::Ok, S::Error> {
@@ -125,18 +152,24 @@ fn serialize_raw_json<S: Serializer>(
     if depth > busbar_plugin_sdk::json::MAX_JSON_DEPTH {
         return Err(S::Error::custom("JSON nesting exceeds maximum depth"));
     }
-    let bytes = bytes.trim_ascii();
-    let Some(&first) = bytes.first() else {
+    let Some(&first) = document.get(start) else {
         return Err(S::Error::custom("empty JSON value"));
     };
+    // A container is read member by member below; anything else is read whole here.
+    let bytes = if matches!(first, b'[' | b'{') {
+        document
+    } else {
+        let stop = busbar_plugin_sdk::spans::value_end(document, start)
+            .ok_or_else(|| S::Error::custom("invalid JSON value"))?;
+        end.set(stop);
+        &document[start..stop]
+    };
+    let inner = Cell::new(0);
     match first {
         b'n' if bytes == b"null" => serializer.serialize_unit(),
         b't' if bytes == b"true" => serializer.serialize_bool(true),
         b'f' if bytes == b"false" => serializer.serialize_bool(false),
         b'"' => {
-            if busbar_plugin_sdk::spans::value_end(bytes, 0) != Some(bytes.len()) {
-                return Err(S::Error::custom("invalid JSON string"));
-            }
             let inner = &bytes[1..bytes.len() - 1];
             if !inner.contains(&b'\\') && inner.iter().all(|&b| b >= 0x20) {
                 let text = std::str::from_utf8(inner).map_err(S::Error::custom)?;
@@ -148,7 +181,7 @@ fn serialize_raw_json<S: Serializer>(
             }
         }
         b'[' => {
-            let mut at = 1;
+            let mut at = start + 1;
             let skip_ws = |at: &mut usize| {
                 while bytes.get(*at).is_some_and(u8::is_ascii_whitespace) {
                     *at += 1;
@@ -158,10 +191,15 @@ fn serialize_raw_json<S: Serializer>(
             let mut seq = serializer.serialize_seq(None)?;
             if bytes.get(at) != Some(&b']') {
                 loop {
-                    let end = busbar_plugin_sdk::spans::value_end(bytes, at)
+                    inner.set(0);
+                    seq.serialize_element(&NestedRawJson {
+                        bytes,
+                        start: at,
+                        end: &inner,
+                        depth: depth + 1,
+                    })?;
+                    at = past_value(bytes, at, &inner)
                         .ok_or_else(|| S::Error::custom("invalid JSON array element"))?;
-                    seq.serialize_element(&NestedRawJson(&bytes[at..end], depth + 1))?;
-                    at = end;
                     skip_ws(&mut at);
                     match bytes.get(at) {
                         Some(b',') => {
@@ -173,15 +211,11 @@ fn serialize_raw_json<S: Serializer>(
                     }
                 }
             }
-            at += 1;
-            skip_ws(&mut at);
-            if at != bytes.len() {
-                return Err(S::Error::custom("trailing bytes after JSON array"));
-            }
+            end.set(at + 1);
             seq.end()
         }
         b'{' => {
-            let mut at = 1;
+            let mut at = start + 1;
             let skip_ws = |at: &mut usize| {
                 while bytes.get(*at).is_some_and(u8::is_ascii_whitespace) {
                     *at += 1;
@@ -197,11 +231,11 @@ fn serialize_raw_json<S: Serializer>(
                     let key_end = busbar_plugin_sdk::spans::value_end(bytes, at)
                         .ok_or_else(|| S::Error::custom("invalid JSON object key"))?;
                     let raw_key = &bytes[at..key_end];
-                    let inner = &raw_key[1..raw_key.len() - 1];
+                    let spelled = &raw_key[1..raw_key.len() - 1];
                     let key: std::borrow::Cow<'_, str> =
-                        if !inner.contains(&b'\\') && inner.iter().all(|&b| b >= 0x20) {
+                        if !spelled.contains(&b'\\') && spelled.iter().all(|&b| b >= 0x20) {
                             std::borrow::Cow::Borrowed(
-                                std::str::from_utf8(inner).map_err(S::Error::custom)?,
+                                std::str::from_utf8(spelled).map_err(S::Error::custom)?,
                             )
                         } else {
                             std::borrow::Cow::Owned(
@@ -216,10 +250,18 @@ fn serialize_raw_json<S: Serializer>(
                     }
                     at += 1;
                     skip_ws(&mut at);
-                    let val_end = busbar_plugin_sdk::spans::value_end(bytes, at)
+                    inner.set(0);
+                    map.serialize_entry(
+                        &*key,
+                        &NestedRawJson {
+                            bytes,
+                            start: at,
+                            end: &inner,
+                            depth: depth + 1,
+                        },
+                    )?;
+                    at = past_value(bytes, at, &inner)
                         .ok_or_else(|| S::Error::custom("invalid JSON object value"))?;
-                    map.serialize_entry(&*key, &NestedRawJson(&bytes[at..val_end], depth + 1))?;
-                    at = val_end;
                     skip_ws(&mut at);
                     match bytes.get(at) {
                         Some(b',') => {
@@ -231,17 +273,10 @@ fn serialize_raw_json<S: Serializer>(
                     }
                 }
             }
-            at += 1;
-            skip_ws(&mut at);
-            if at != bytes.len() {
-                return Err(S::Error::custom("trailing bytes after JSON object"));
-            }
+            end.set(at + 1);
             map.end()
         }
         b'-' | b'0'..=b'9' => {
-            if busbar_plugin_sdk::spans::value_end(bytes, 0) != Some(bytes.len()) {
-                return Err(S::Error::custom("invalid JSON number"));
-            }
             if bytes.iter().all(u8::is_ascii_digit) && (bytes.len() == 1 || bytes[0] != b'0') {
                 if let Ok(text) = std::str::from_utf8(bytes) {
                     if let Ok(n) = text.parse::<u64>() {

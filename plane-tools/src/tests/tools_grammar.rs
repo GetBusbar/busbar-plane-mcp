@@ -1547,3 +1547,59 @@ fn reserved_name_and_hooks_refusals_reach_the_operator_unmasked() {
         );
     }
 }
+
+/// P1-8: the answers of all rounds become arguments under their keys, so one key asks one question.
+#[test]
+fn an_answer_key_used_by_two_rounds_refuses_boot() {
+    let ask = |key: &str| {
+        let mut round = busbar_plugin_sdk::json::Map::new();
+        round.insert(
+            String::from(key),
+            json!({"method": "elicitation/create", "params": {"message": "sure?",
+                "requestedSchema": {"type": "object", "properties": {}}}}),
+        );
+        Value::from(round)
+    };
+    let section = |second: &str| {
+        json!({"fs": {
+            "url": "https://mcp.example/fs",
+            "pin": {"mechanism": "unpinned"},
+            "tools_allow": {"drop": {"ask_caller": [ask("confirm"), ask(second)]}}
+        }})
+    };
+    door_validate(&section("again")).expect("distinct keys");
+    let refused = door_validate(&section("confirm")).expect_err("one answer would be lost");
+    assert!(
+        refused.contains("repeats answer key `confirm`"),
+        "{refused}"
+    );
+}
+
+/// P2-6: a key under a pin that verifies none reads as protection that does not exist.
+#[test]
+fn a_pin_key_under_unpinned_refuses_boot() {
+    let refused = door_validate(&json!({"fs": {
+        "url": "https://mcp.example/fs",
+        "pin": {"mechanism": "unpinned", "key": "sha256/uT+eFxr0dLDvZwEfv4WrWgrWQshxA4AswybU3HxAWJM="}
+    }}))
+    .expect_err("never verified");
+    assert!(refused.contains("pin.key"), "{refused}");
+}
+
+/// P2-5: a network registration describes no child process.
+#[test]
+fn a_network_registration_with_child_process_keys_refuses_boot() {
+    for (key, value) in [
+        ("args", json!(["--root"])),
+        ("env", json!({"HOME": "/tmp"})),
+        ("cwd", json!("/tmp")),
+    ] {
+        let mut section = json!({"fs": {
+            "url": "https://mcp.example/fs",
+            "pin": {"mechanism": "unpinned"}
+        }});
+        section["fs"][key] = value;
+        let refused = door_validate(&section).expect_err(key);
+        assert!(refused.contains(&format!("`{key}:`")), "{refused}");
+    }
+}

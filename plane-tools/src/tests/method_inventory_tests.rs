@@ -72,7 +72,10 @@ fn the_issued_method_set_accounts_for_the_inventory() {
         issued.insert(method.to_string());
     }
     issued.insert(crate::adapt::METHOD_PING.to_owned());
-    issued.insert(crate::task_flow::METHOD_CANCELLED.to_owned());
+    let cancelled = crate::session::session_flow_tests::cancelled_child_message();
+    let cancelled: busbar_plugin_sdk::json::Value =
+        busbar_plugin_sdk::json::parse(&cancelled).expect("the message is JSON");
+    issued.insert(cancelled["method"].as_str().expect("method").to_owned());
     let mapping = crate::apps_flow::Mapping {
         server: "fs".into(),
         tool: "fs_view".into(),
@@ -94,7 +97,7 @@ fn the_issued_method_set_accounts_for_the_inventory() {
         crate::revision::Revision::R2025_06_18,
         session,
         &texts,
-        Some(crate::ir::Severity::Debug),
+        Some((crate::ir::Severity::Debug, crate::raw::Raw::of(&"log-7"))),
     )
     .expect("the log level request lowers");
     for bytes in [resource.body, discover, log_level.body] {
@@ -134,7 +137,7 @@ fn a_method_the_session_ladder_sends_is_not_named_as_never_sent() {
         crate::revision::Revision::R2025_06_18,
         session,
         &texts,
-        Some(crate::ir::Severity::Debug),
+        Some((crate::ir::Severity::Debug, crate::raw::Raw::of(&"log-7"))),
     )
     .expect("the log level request lowers");
     let message: busbar_plugin_sdk::json::Value =

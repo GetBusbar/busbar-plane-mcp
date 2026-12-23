@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 use super::*;
-use crate::tool_tasks::{ParkRead, Progress};
+use crate::tool_tasks::{ParkRead, Progress, BAG_CHUNKS, PARK_BAGS};
 
 #[derive(Debug)]
 pub(super) enum DependencyRead {
@@ -65,8 +65,17 @@ impl Mcp {
         let Some(read) = ParkRead::new(task) else {
             return self.versioned_unavailable(s, out);
         };
-        for key in read.keys() {
-            wire::lookup_caller(out, key)?;
+        for (index, key) in read.keys().enumerate() {
+            if index < PARK_BAGS {
+                wire::lookup_prefix_caller_at(
+                    out,
+                    &mut s.scratch,
+                    format_args!("{key}"),
+                    BAG_CHUNKS as u32,
+                )?;
+            } else {
+                wire::lookup_caller(out, key)?;
+            }
         }
         t.read = TaskRead::Versioned(DependencyRead::Park(read));
         s.waiting |= wait::LOOKUP;
@@ -241,6 +250,25 @@ impl Mcp {
         responses: &Raw,
         now: u64,
     ) -> Result<(), Fail> {
+        // The bound a reply to an ask has everywhere: the asked server's own.
+        let asked = task
+            .park
+            .as_ref()
+            .and_then(|park| park.operator.as_ref())
+            .and_then(|binding| {
+                let def = self.section.servers.get(binding.server())?;
+                Some((binding.server(), &def.sampling_bounds))
+            });
+        if let Some((server, bounds)) = asked {
+            if let Err(refusal) =
+                call::judge_input_response(server, bounds, responses.as_bytes().len())
+            {
+                let Some(id) = s.task.as_ref().map(|t| t.rpc_id.clone()) else {
+                    return Ok(());
+                };
+                return s.refuse(out, &invalid(&id, crate::cold::owned!("{refusal}")));
+            }
+        }
         if let Some(park) = task.park.as_ref().filter(|park| park.inputs.is_none()) {
             // A park without bound inputs has no root anchor. Establish that its issuing contract
             // and saved data cannot supply a root before allowing any partial or final write.

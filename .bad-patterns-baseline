@@ -36,8 +36,6 @@ plane-tools/src/call.rs: BP14 unwired_pub: pub `REASON_UPSTREAM_UNAVAILABLE` is 
 plane-tools/src/call.rs: BP03 fresh_buffer: `joined` is a fresh per-call buffer that this fn grows (format!/collect by another spelling); write into the op's reused buffer (a field or a passed-in &mut, cleared per use)
 plane-tools/src/call.rs: BP03 fresh_buffer: `bytes` is a fresh per-call buffer that this fn grows (format!/collect by another spelling); write into the op's reused buffer (a field or a passed-in &mut, cleared per use)
 plane-tools/src/call.rs: BP03 fresh_buffer: `out` is a fresh per-call buffer that this fn grows (format!/collect by another spelling); write into the op's reused buffer (a field or a passed-in &mut, cleared per use)
-plane-tools/src/carrier.rs: BP03 fresh_buffer: `owed` is a fresh per-call buffer that this fn grows (format!/collect by another spelling); write into the op's reused buffer (a field or a passed-in &mut, cleared per use)
-plane-tools/src/carrier.rs: BP04 state_scan: O(n) loop over shared state under its lock in a request-path op; index it, or sweep it in the tick
 plane-tools/src/client/compat.rs: BP03 fresh_buffer: `bytes` is a fresh per-call buffer that this fn grows (format!/collect by another spelling); write into the op's reused buffer (a field or a passed-in &mut, cleared per use)
 plane-tools/src/client/compat.rs: BP14 unwired_pub: pub `feed_into` is named in no other file: make it private (rustc's dead_code then judges it) or delete it
 plane-tools/src/client/jsonrpc.rs: BP03 fresh_buffer: `body` is a fresh per-call buffer that this fn grows (format!/collect by another spelling); write into the op's reused buffer (a field or a passed-in &mut, cleared per use)
@@ -50,8 +48,6 @@ plane-tools/src/held.rs: BP02 into_alloc: a non-empty `vec![..]` allocates a Vec
 plane-tools/src/held.rs: BP03 fresh_buffer: `out` is a fresh per-call buffer that this fn grows (format!/collect by another spelling); write into the op's reused buffer (a field or a passed-in &mut, cleared per use)
 plane-tools/src/ladder.rs: BP03 fresh_buffer: `value` is a fresh per-call buffer that this fn grows (format!/collect by another spelling); write into the op's reused buffer (a field or a passed-in &mut, cleared per use)
 plane-tools/src/line_flow.rs: BP03 fresh_buffer: `spliced` is a fresh per-call buffer that this fn grows (format!/collect by another spelling); write into the op's reused buffer (a field or a passed-in &mut, cleared per use)
-plane-tools/src/listen_flow.rs: BP02 into_alloc: `text` is a thin wrapper around `from` outside the request-path tree: the call allocates per call all the same; borrow (&str, &[u8], Cow), use a &'static str, or write into the op's reused buffer
-plane-tools/src/listen_flow.rs: BP02 into_alloc: `text` is a thin wrapper around `from` outside the request-path tree: the call allocates per call all the same; borrow (&str, &[u8], Cow), use a &'static str, or write into the op's reused buffer
 plane-tools/src/raw.rs: BP03 fresh_buffer: `bytes` is a fresh per-call buffer that this fn grows (format!/collect by another spelling); write into the op's reused buffer (a field or a passed-in &mut, cleared per use)
 plane-tools/src/raw.rs: BP02 into_alloc: `Vec::from` allocates an owned value per call; borrow (&str, &[u8], Cow), use a &'static str, or write into the op's reused buffer
 plane-tools/src/reads.rs: BP03 fresh_buffer: `out` is a fresh per-call buffer that this fn grows (format!/collect by another spelling); write into the op's reused buffer (a field or a passed-in &mut, cleared per use)
@@ -119,7 +115,6 @@ plane-tools/src/tests/trust_tests.rs: BP14 unwired_pub: pub `old_state` is named
 plane-tools/src/tests/trust_tests.rs: BP14 unwired_pub: pub `old_trust_view` is named in no other file: make it private (rustc's dead_code then judges it) or delete it
 plane-tools/src/tests/trust_tests.rs: BP14 unwired_pub: pub `old_health_view` is named in no other file: make it private (rustc's dead_code then judges it) or delete it
 plane-tools/src/tool_tasks/active.rs: BP02 into_alloc: `to_vec` called as a path allocates an owned copy per call; borrow (&str, &[u8], Cow), use a &'static str, or write into the op's reused buffer
-plane-tools/src/tool_tasks/active.rs: BP02 into_alloc: a non-empty `vec![..]` allocates a Vec per call (`Vec::from` by another spelling); borrow an array or slice, or extend the op's reused buffer
 plane-tools/src/tool_tasks/active.rs: BP02 into_alloc: `Vec::from` allocates an owned value per call; borrow (&str, &[u8], Cow), use a &'static str, or write into the op's reused buffer
 plane-tools/src/tool_tasks/active.rs: BP03 fresh_buffer: `bytes` is a fresh per-call buffer that this fn grows (format!/collect by another spelling); write into the op's reused buffer (a field or a passed-in &mut, cleared per use)
 plane-tools/src/tool_tasks/active.rs: BP04 state_scan: O(n) `.all(..)` over accumulated state in a request-path op; index it by key or keep the aggregate up to date on insert
@@ -132,7 +127,6 @@ plane-tools/src/tool_tasks.rs: BP02 into_alloc: `text` is a thin wrapper around 
 plane-tools/src/tool_tasks.rs: BP02 into_alloc: `to_vec` called as a path allocates an owned copy per call; borrow (&str, &[u8], Cow), use a &'static str, or write into the op's reused buffer
 plane-tools/src/tool_tasks.rs: BP03 fresh_buffer: `canonical` is a fresh per-call buffer that this fn grows (format!/collect by another spelling); write into the op's reused buffer (a field or a passed-in &mut, cleared per use)
 plane-tools/src/tool_tasks.rs: BP04 state_scan: O(n) `.any(..)` over accumulated state in a request-path op; index it by key or keep the aggregate up to date on insert
-plane-tools/src/tool_tasks.rs: BP14 unwired_pub: pub `not_kept` is named in no other file: make it private (rustc's dead_code then judges it) or delete it
 plane-tools/src/tool_tasks.rs: BP03 fresh_buffer: `asks` is a fresh per-call buffer that this fn grows (format!/collect by another spelling); write into the op's reused buffer (a field or a passed-in &mut, cleared per use)
 plane-tools/src/tools_config.rs: BP14 unwired_pub: pub `DEFAULT_VERIFY_TTL_MS` is named in no other file: make it private (rustc's dead_code then judges it) or delete it
 plane-tools/src/tools_config.rs: BP14 unwired_pub: pub `is_core_upstream` is named in no other file: make it private (rustc's dead_code then judges it) or delete it

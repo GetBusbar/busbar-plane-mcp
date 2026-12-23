@@ -83,9 +83,8 @@ impl Mcp {
                         .unwrap_or(crate::ladder::ASKED);
                     let (climb, initialize) = Ladder::start_with_asked(template, first, asked)
                         .map_err(super::unrepresentable)?;
-                    let climb = climb
-                        .keeping()
-                        .with_log_level(crate::call::requested_log_level(s.params.as_ref()));
+                    let log_level = s.log_level();
+                    let climb = climb.keeping().with_log_level(log_level);
                     s.ladder = Some(climb);
                     return self.send_rung(h, s, &initialize, out);
                 }
@@ -303,13 +302,15 @@ impl Mcp {
                 self.hold_link(h, s, &exchange, out)
             }
             Next::Settle(answer) => {
-                // Core's retry verdict restarts the whole member attempt. A verification
-                // handshake precedes dispatch; a refused business request already went out.
+                // Core's retry verdict restarts the whole member attempt. A handshake that verifies
+                // the tool or opens the call's session precedes dispatch; a refused business request
+                // already went out.
                 if let Some((status, delay)) = s.rung_backoff.take().filter(|(status, _)| {
                     *status == answer.status
                         && !s.operation_sent
                         && !s.responded
-                        && Self::looking(s)
+                        && s.admitted.is_some()
+                        && s.apps.is_none()
                 }) {
                     s.failed = true;
                     if let Some(climb) = s.ladder.as_mut() {
@@ -386,20 +387,7 @@ impl Mcp {
             SendGate::Stopped => return self.task_send_stopped(s, out),
             SendGate::Open(scope) => scope,
         };
-        out.put_pod(
-            tag::UP_NEW,
-            &UpNew {
-                exchange: exchange.exchange,
-                carrier: plane::CARRIER_DEFAULT,
-                outbound: plane::OUTBOUND_DEFAULT,
-                _r: 0,
-            },
-        )?;
-        out.put_text(generic::H_METHOD, exchange.call.verb)?;
-        out.put_text(generic::H_PATH, &exchange.call.target)?;
-        if exchange.origin {
-            out.put(tag::UP_ORIGIN_PATH, &[])?;
-        }
+        exchange_head(out, exchange)?;
         if let Some(scope) = scope {
             out.put_text(tag::UP_SCOPE, scope)?;
         }
@@ -410,6 +398,10 @@ impl Mcp {
         if exchange.exchange == ladder::exchange::CALL && s.apps.is_none() {
             s.http_sent = Some(super::emitted_id(&exchange.call.body)?);
             s.http_target = Some(s.texts.hold(&exchange.call.target));
+            // The same rung carries a listing while the tool is verified or a member is listed.
+            if !Self::looking(s) && s.listing_member().is_none() {
+                s.operation_sent = true;
+            }
         }
         out.put(tag::UP_BODY, &exchange.call.body)?;
         s.progress.sent_http(&exchange.call, s.revision);
@@ -422,6 +414,61 @@ impl Mcp {
         }
         Ok(())
     }
+
+    /// Answer the member's own requests among `notices` on the link that carried them. The replies
+    /// leave the state of the call's own exchanges alone.
+    fn answer_member(
+        &self,
+        h: &Host,
+        s: &mut Call,
+        notices: &link::Notices,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        for notice in notices.iter() {
+            let Some(member) = s.link_member() else {
+                return Ok(());
+            };
+            let def = self.section.servers.get(member);
+            let Some(reply) = crate::child::link_reply(notice, member, def) else {
+                continue;
+            };
+            let Some(exchange) = s.link.as_mut().and_then(|link| link.reply(reply)) else {
+                return Ok(());
+            };
+            let SendGate::Open(scope) = s.send_gate(h.mono_ns()) else {
+                return Ok(());
+            };
+            exchange_head(out, &exchange)?;
+            if let Some(scope) = scope {
+                out.put_text(tag::UP_SCOPE, scope)?;
+            }
+            for (name, value) in &exchange.call.fields {
+                out.put_pair(generic::PAIR, name, value.as_bytes())?;
+            }
+            out.put(tag::UP_BODY, &exchange.call.body)?;
+            s.defer_close = true;
+        }
+        Ok(())
+    }
+}
+
+/// Open `exchange` on core: its number, method and path.
+fn exchange_head(out: &mut Out<'_>, exchange: &Exchange) -> Result<(), Fail> {
+    out.put_pod(
+        tag::UP_NEW,
+        &UpNew {
+            exchange: exchange.exchange,
+            carrier: plane::CARRIER_DEFAULT,
+            outbound: plane::OUTBOUND_DEFAULT,
+            _r: 0,
+        },
+    )?;
+    out.put_text(generic::H_METHOD, exchange.call.verb)?;
+    out.put_text(generic::H_PATH, &exchange.call.target)?;
+    if exchange.origin {
+        out.put(tag::UP_ORIGIN_PATH, &[])?;
+    }
+    Ok(())
 }
 
 impl Mcp {
@@ -553,6 +600,9 @@ impl Mcp {
             .as_mut()
             .map(link::Link::take_notices)
             .unwrap_or_default();
+        if !notices.is_empty() {
+            self.answer_member(h, s, &notices, out)?;
+        }
         let relayed = (!notices.is_empty() && !Self::looking(s)).then(|| {
             let answered = s.responded;
             notices

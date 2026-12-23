@@ -121,7 +121,14 @@ fn failed_sse_reconnect_404_never_reinitializes_or_replays_cached_tool_post() {
 
     // Original business POST returned HTTP 200 SSE with a priming event ID and closed before answering.
     let mut out = Reply::new();
-    assert!(Mcp::maybe_resume_sse(&HOST, &mut s, 0, b"id: evt-1\ndata: \n\n", &mut out).unwrap());
+    assert!(Mcp::maybe_resume_sse(
+        &HOST,
+        &mut s,
+        (0, 60_000),
+        b"id: evt-1\ndata: \n\n",
+        &mut out
+    )
+    .unwrap());
     let resume = s.sse_resume.expect("scheduled SSE resume");
     assert_eq!(resume.exchange, exchange::SSE_RESUME_BASE);
     assert_eq!(resume.origin_exchange, 0);
@@ -167,5 +174,76 @@ fn failed_sse_reconnect_downgrades_retryable_verdicts_to_hard() {
     assert_eq!(
         sse_resume_attempt_verdict(false, plane::ATT_RETRY),
         plane::ATT_RETRY
+    );
+}
+
+/// P2-50: one call reconnects at most three times, and waits the whole delay the member asks for or
+/// does not reconnect at all.
+#[test]
+fn a_stream_that_never_answers_is_resumed_three_times_and_its_delay_kept() {
+    static HOST: Host = Host::new(
+        0,
+        busbar_plugin_sdk::host::HostFns {
+            now: None,
+            mono: None,
+            random: None,
+            crypto: None,
+            log: None,
+            log_level: None,
+            grow: None,
+            deployment: None,
+            service: None,
+        },
+    );
+    let section = crate::statement::test_support::read_tools_section(
+        br#"{"fs": {"url": "https://mcp.example/fs", "pin": {"mechanism": "unpinned"},
+            "tools_allow": {"write_file": {"schema_hash": "sha256:aa"}}}}"#,
+    )
+    .expect("section");
+    let catalogue = crate::catalogue::Catalogue::build(1, &section);
+    let entry = catalogue
+        .tool_seen("fs_write_file", |_| false)
+        .expect("tool entry");
+    let call = || {
+        let mut s = Call::new(false, String::from("caller"));
+        s.admitted = Some(std::sync::Arc::new(AdmittedCall {
+            entry: entry.clone(),
+            arguments: Raw::empty_object(),
+            operator_answers: None,
+            roots_epoch: None,
+            id: Raw::of(&1),
+            progress_token: None,
+            capabilities: Raw::empty_object(),
+            sent_digest: String::new(),
+            initial_input_responses: None,
+            relay: None,
+        }));
+        s.status = 200;
+        s.sse = true;
+        s.http_target = Some(s.texts.hold("/fs"));
+        s.http_sent = Some(Raw::of(&"call-1"));
+        s
+    };
+    let resume = |s: &mut Call, stream: &[u8]| {
+        Mcp::maybe_resume_sse(&HOST, s, (0, 60_000), stream, &mut Reply::new()).unwrap()
+    };
+
+    let mut s = call();
+    for attempt in 1..=3 {
+        assert!(resume(&mut s, b"id: evt-1\ndata: \n\n"));
+        assert_eq!(s.sse_resume.expect("scheduled").attempts, attempt);
+    }
+    assert!(!resume(&mut s, b"id: evt-1\ndata: \n\n"), "the cap");
+
+    let mut s = call();
+    assert!(resume(&mut s, b"id: evt-1\nretry: 30000\ndata: \n\n"));
+    assert_eq!(
+        s.sse_resume.expect("scheduled").due_ns,
+        30_000 * 1_000_000,
+        "the whole delay"
+    );
+    assert!(
+        !resume(&mut call(), b"id: evt-1\nretry: 999999999\ndata: \n\n"),
+        "a delay past the call's own limit is never shortened to fit"
     );
 }

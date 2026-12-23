@@ -329,11 +329,6 @@ impl Listen {
         }
     }
 
-    /// Whether any upstream `*/list_changed` announcement is waiting for the next step.
-    pub(crate) fn has_pending_list_changes(&self) -> bool {
-        self.pending_list_changes.iter().any(|on| *on)
-    }
-
     /// Whether this subscription accepted this resource URI.
     pub(crate) fn watches_resource(&self, uri: &str) -> bool {
         self.accepted

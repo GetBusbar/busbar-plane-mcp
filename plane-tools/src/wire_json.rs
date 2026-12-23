@@ -22,12 +22,14 @@ pub(crate) fn valid(bytes: &[u8]) -> bool {
     validate_json(bytes).is_ok()
 }
 
-fn validate_json(bytes: &[u8]) -> Result<(), json::Error> {
+/// The document's deepest container nesting, when it is well formed.
+fn validate_json(bytes: &[u8]) -> Result<usize, json::Error> {
     if std::str::from_utf8(bytes).is_err() {
         return Err(refused());
     }
     let mut stack = [0_u8; spans::MAX_JSON_DEPTH];
     let mut depth = 0_usize;
+    let mut deepest = 0_usize;
     let mut i = skip_ws(bytes, 0);
 
     loop {
@@ -66,6 +68,7 @@ fn validate_json(bytes: &[u8]) -> Result<(), json::Error> {
                 } else {
                     stack[depth] = b'[';
                     depth += 1;
+                    deepest = deepest.max(depth);
                     continue;
                 }
             }
@@ -88,6 +91,7 @@ fn validate_json(bytes: &[u8]) -> Result<(), json::Error> {
                     i = skip_ws(bytes, i + 1);
                     stack[depth] = b'{';
                     depth += 1;
+                    deepest = deepest.max(depth);
                     continue;
                 }
             }
@@ -98,7 +102,7 @@ fn validate_json(bytes: &[u8]) -> Result<(), json::Error> {
             i = skip_ws(bytes, i);
             if depth == 0 {
                 return if i == bytes.len() {
-                    Ok(())
+                    Ok(deepest)
                 } else {
                     Err(refused())
                 };
@@ -272,13 +276,15 @@ pub(crate) fn member(doc: &[u8], at: usize, key: &str) -> Option<Span> {
 }
 
 pub(crate) fn canonical(src: &[u8], out: &mut Vec<u8>) -> Result<(), json::Error> {
-    validate_json(src)?;
+    let deepest = validate_json(src)?;
     let start = skip_ws(src, 0);
-    write_value(src, start, out, &mut Members::new())
+    let ends = Ends::of(src, start, deepest);
+    write_document(src, start, &ends, out)
 }
 
 pub(crate) fn canonical_at(doc: &[u8], span: Span, out: &mut Vec<u8>) -> Result<(), json::Error> {
-    write_value(doc, span.start, out, &mut Members::new())
+    let ends = Ends::of(doc, span.start, nesting(doc, span.start));
+    write_document(doc, span.start, &ends, out)
 }
 
 fn skip_ws(b: &[u8], mut i: usize) -> usize {
@@ -290,6 +296,109 @@ fn skip_ws(b: &[u8], mut i: usize) -> usize {
 
 fn refused() -> json::Error {
     <json::Error as serde::de::Error>::custom("JSON document is not well formed")
+}
+
+/// Nesting up to which a container's end is found by scanning it: the scans cost one pass per level.
+const SCANNED_DEPTH: usize = 8;
+
+/// Containers no longer than this are scanned at any depth, which keeps the index small.
+const SCANNED_BYTES: usize = 32;
+
+/// Where the long containers of a deeply nested value end, by where they start. Without it every
+/// level scans its whole subtree again, and the peer chooses the depth.
+struct Ends(Vec<(usize, usize)>);
+
+impl Ends {
+    fn of(src: &[u8], start: usize, deepest: usize) -> Self {
+        let mut ends = Vec::new();
+        if deepest > SCANNED_DEPTH {
+            let mut open = Vec::with_capacity(deepest);
+            let read = containers(src, start, |event| match event {
+                Container::Open(at) => {
+                    open.push(ends.len());
+                    ends.push((at, at));
+                }
+                Container::Close(end) => {
+                    let Some(index) = open.pop() else { return };
+                    let begun: usize = ends[index].0;
+                    if end - begun > SCANNED_BYTES {
+                        ends[index].1 = end;
+                    } else {
+                        // Everything inside is shorter still, so this entry is the last one.
+                        ends.truncate(index);
+                    }
+                }
+            });
+            if read.is_none() {
+                ends.clear();
+            }
+        }
+        Self(ends)
+    }
+
+    /// One past the value that starts at `at`.
+    fn end_of(&self, src: &[u8], at: usize) -> Option<usize> {
+        if matches!(src.get(at), Some(b'{' | b'[')) {
+            if let Ok(index) = self.0.binary_search_by_key(&at, |(start, _)| *start) {
+                return Some(self.0[index].1);
+            }
+        }
+        spans::value_end(src, at)
+    }
+}
+
+enum Container {
+    Open(usize),
+    Close(usize),
+}
+
+/// Meet each container of the value at `start` as it opens and closes, in one pass.
+fn containers(src: &[u8], start: usize, mut meet: impl FnMut(Container)) -> Option<()> {
+    let mut i = skip_ws(src, start);
+    let mut depth = 0_usize;
+    loop {
+        match src.get(i)? {
+            b'"' => i = spans::string_end(src, i)?,
+            b'{' | b'[' => {
+                meet(Container::Open(i));
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.checked_sub(1)?;
+                i += 1;
+                meet(Container::Close(i));
+            }
+            _ => i += 1,
+        }
+        if depth == 0 {
+            return Some(());
+        }
+    }
+}
+
+fn nesting(src: &[u8], start: usize) -> usize {
+    let mut depth = 0_usize;
+    let mut deepest = 0_usize;
+    let read = containers(src, start, |event| match event {
+        Container::Open(_) => {
+            depth += 1;
+            deepest = deepest.max(depth);
+        }
+        Container::Close(_) => depth -= 1,
+    });
+    // A value that does not close is refused by the writer, which finds that out by scanning.
+    read.map_or(0, |()| deepest)
+}
+
+fn write_document(
+    src: &[u8],
+    start: usize,
+    ends: &Ends,
+    out: &mut Vec<u8>,
+) -> Result<(), json::Error> {
+    let end = ends.end_of(src, start).ok_or_else(refused)?;
+    write_value(src, Span::new(start, end), ends, out, &mut Members::new())
 }
 
 const INLINE_MEMBERS: usize = 16;
@@ -373,17 +482,17 @@ impl<'s> Members<'s> {
 
 fn write_value<'s>(
     src: &'s [u8],
-    at: usize,
+    value: Span,
+    ends: &Ends,
     out: &mut Vec<u8>,
     members: &mut Members<'s>,
 ) -> Result<(), json::Error> {
-    let end = spans::value_end(src, at).ok_or_else(refused)?;
-    match src.get(at) {
-        Some(b'{') => write_object(src, at, out, members),
-        Some(b'[') => write_array(src, at, end, out, members),
-        Some(b'"') => write_string(src, Span::new(at, end), out),
+    match src.get(value.start) {
+        Some(b'{') => write_object(src, value, ends, out, members),
+        Some(b'[') => write_array(src, value, ends, out, members),
+        Some(b'"') => write_string(src, value, out),
         _ => {
-            out.extend_from_slice(src.get(at..end).ok_or_else(refused)?);
+            out.extend_from_slice(src.get(value.start..value.end).ok_or_else(refused)?);
             Ok(())
         }
     }
@@ -535,21 +644,22 @@ fn write_string(src: &[u8], span: Span, out: &mut Vec<u8>) -> Result<(), json::E
 
 fn write_array<'s>(
     src: &'s [u8],
-    at: usize,
-    end: usize,
+    array: Span,
+    ends: &Ends,
     out: &mut Vec<u8>,
     members: &mut Members<'s>,
 ) -> Result<(), json::Error> {
     out.push(b'[');
-    let mut i = skip_ws(src, at + 1);
+    let mut i = skip_ws(src, array.start + 1);
     let mut first = true;
-    while i < end && src.get(i) != Some(&b']') {
+    while i < array.end && src.get(i) != Some(&b']') {
         if !first {
             out.push(b',');
         }
         first = false;
-        write_value(src, i, out, members)?;
-        i = skip_ws(src, spans::value_end(src, i).ok_or_else(refused)?);
+        let end = ends.end_of(src, i).ok_or_else(refused)?;
+        write_value(src, Span::new(i, end), ends, out, members)?;
+        i = skip_ws(src, end);
         if src.get(i) == Some(&b',') {
             i = skip_ws(src, i + 1);
         }
@@ -558,26 +668,52 @@ fn write_array<'s>(
     Ok(())
 }
 
+/// [`spans::scan`] with the values' ends taken from `ends`; `None` when a key cannot be read.
+fn scan_object<'s>(
+    src: &'s [u8],
+    open: usize,
+    ends: &Ends,
+    mut each: impl FnMut(Cow<'s, str>, Span),
+) -> Option<()> {
+    let mut i = skip_ws(src, open + 1);
+    if src.get(i) == Some(&b'}') {
+        return Some(());
+    }
+    loop {
+        let key_end = spans::string_end(src, i)?;
+        let key = text(src, Span::new(i, key_end))?;
+        i = skip_ws(src, key_end);
+        if src.get(i) != Some(&b':') {
+            return None;
+        }
+        let start = skip_ws(src, i + 1);
+        let end = ends.end_of(src, start)?;
+        each(key, Span::new(start, end));
+        i = skip_ws(src, end);
+        match src.get(i) {
+            Some(b',') => i = skip_ws(src, i + 1),
+            Some(b'}') => return Some(()),
+            _ => return None,
+        }
+    }
+}
+
 fn write_object<'s>(
     src: &'s [u8],
-    at: usize,
+    object: Span,
+    ends: &Ends,
     out: &mut Vec<u8>,
     members: &mut Members<'s>,
 ) -> Result<(), json::Error> {
     // Sorted insertion by decoded key; duplicate keys overwrite the earlier value span in place.
     let base = members.len();
-    let mut readable = true;
     let mut wide: BTreeMap<Cow<'s, str>, Span> = BTreeMap::new();
-    spans::scan(src, at, |m| {
-        let Some(key) = text(src, Span::new(m.key_start, m.key_start + m.raw_key.len())) else {
-            readable = false;
-            return;
-        };
+    scan_object(src, object.start, ends, |key, value| {
         if !wide.is_empty() {
-            wide.insert(key, m.value());
+            wide.insert(key, value);
             return;
         }
-        members.insert_sorted(base, key, m.value());
+        members.insert_sorted(base, key, value);
         let end = members.len();
         if end - base > WIDE_MEMBERS {
             for i in base..end {
@@ -587,7 +723,6 @@ fn write_object<'s>(
             members.truncate(base);
         }
     })
-    .filter(|_| readable)
     .ok_or_else(refused)?;
     let end = members.len();
     out.push(b'{');
@@ -600,7 +735,7 @@ fn write_object<'s>(
         first = false;
         write_json_str(key, out);
         out.push(b':');
-        write_value(src, value_span.start, out, members)?;
+        write_value(src, *value_span, ends, out, members)?;
     }
     for i in base..end {
         if !first {
@@ -610,7 +745,7 @@ fn write_object<'s>(
         let (key, value_span) = members.take_entry(i);
         write_json_str(&key, out);
         out.push(b':');
-        write_value(src, value_span.start, out, members)?;
+        write_value(src, value_span, ends, out, members)?;
     }
     members.truncate(base);
     out.push(b'}');
