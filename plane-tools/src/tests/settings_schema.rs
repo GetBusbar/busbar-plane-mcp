@@ -64,6 +64,27 @@ fn raw_registration_resource_is_reachable_and_bounded() {
 }
 
 #[test]
+fn tools_servers_shape_does_not_require_format_2() {
+    let document: Value = json::parse_str(crate::describe::INSTANCE_SCHEMA).unwrap();
+    let raw = schema_at(
+        document["x-busbar-user-configuration"]["schema_ref"]
+            .as_str()
+            .unwrap(),
+    );
+    let authored = schema_at("#/$defs/authored_section");
+    let registration = server();
+    let without_format = json!({"servers": {"example": registration}});
+    let with_format = json!({"format": 2, "servers": {"example": registration}});
+
+    assert!(accepts(&authored, &without_format));
+    assert!(accepts(&authored, &with_format));
+    assert!(accepts(&raw, &json!({"tools": without_format})));
+    assert!(accepts(&raw, &json!({"tools": with_format})));
+    assert!(crate::migrate::settle(&json::to_vec(&without_format).unwrap()).is_ok());
+    assert!(crate::migrate::settle(&json::to_vec(&with_format).unwrap()).is_ok());
+}
+
+#[test]
 fn raw_resource_does_not_become_a_plane_lifecycle_field() {
     let lifecycle = schema_at("#/$defs/server");
     let registration = server();
