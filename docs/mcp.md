@@ -117,17 +117,18 @@ Unknown keys fail boot rather than silently un-pinning a server.
 |---|---|---|---|---|
 | `pin` | object | **yes** | - | The out-of-band trust root. Required even when it is `unpinned`. |
 | `pin.mechanism` | `cert_spki` \| `mtls` \| `local_program` \| `unpinned` | **yes** | - | A pin whose mechanism is inferred is a pin whose meaning changes when the inference changes. `cert_spki` and `mtls` are checked **on top of** certificate chain validation, never instead of it: the server's certificate must still chain to a root Busbar trusts for it (the bundled public roots plus this registration's `tls.trust`), and the pin then narrows that chain to one key. The key itself is core's `tls.pin_spki`. `local_program` authenticates a host-launched `transport: stdio` program only. `pinned_pubkey` is refused until MCP manifest signatures are verified. |
-| `pin.key` | string | required for `local_program`; **refused** for `cert_spki` and `mtls` (the far end's key is `tls.pin_spki`) and for `unpinned` | - | For `local_program`, the exact absolute `command:` path. |
+| `pin.key` | string | required for `local_program`; **refused** for `cert_spki` and `mtls` (the far end's key is `tls.pin_spki`) and for `unpinned` | - | For `local_program`, the exact absolute `command.argv[0]` path. |
 | `tls` | object | no; HTTPS members only | absent | This server's TLS identity in core's upstream grammar (`upstreams.<name>.tls`, [configuration](/docs/configuration/)), the same keys on every plane. Core judges each value as written; a key outside the three below is refused. |
 | `tls.pin_spki` | list of strings | no | absent | The far end's key pins: the SHA-256 of the server certificate's whole SubjectPublicKeyInfo, as `sha256/<base64>` (or its plain base64 alias) or `sha256:<64 hex>` (or the 64 hex digits alone). Any match passes, on top of chain, name and validity verification, never instead of it. A `pin.key` beside `cert_spki` or `mtls` is refused: the key is written here. |
 | `tls.trust` | string (PEM certificate bundle) | no | absent | Extra public trust roots for this server alone, added to the bundled public roots. The chain, name and validity are still verified, and any pin is still checked on top. Public certificates only, never a private key or a secret reference. See [A self-signed upstream](#a-self-signed-upstream). |
 | `tls.client_identity` | secret reference | required under `pin.mechanism: mtls` | absent | One reference to the PEM certificate chain and private key busbar presents to this server. |
 | `transport` | `streamable_http` \| `stdio` | no | `streamable_http` | See [Transports](#transports). |
 | `url` | string | **yes** for `streamable_http`; **refused** for `stdio` | `""` | `http://` or `https://`. |
-| `command` | string | **yes** for `stdio`; **refused** otherwise | - | ABSOLUTE path of the binary Busbar spawns. |
-| `args` | list of strings | no; **refused** on non-stdio | `[]` | The child's argv, verbatim. Never split on spaces. |
-| `env` | map of name -> string \| secret ref | no; **refused** on non-stdio | `{}` | The child's WHOLE environment. |
-| `cwd` | string | no; **refused** on non-stdio | Busbar's own | Absolute. |
+| `command` | object | **yes** for `stdio`; **refused** otherwise | - | Child process configuration (`argv`, optional `env`, `cwd`, `pin`). |
+| `command.argv` | list of strings | **yes** inside `command` | - | The child's argv, verbatim, starting with the ABSOLUTE path of the binary Busbar spawns. Never split on spaces. |
+| `command.env` | map of name -> string \| secret ref | no | `{}` | The child's WHOLE environment. |
+| `command.cwd` | string | no | Busbar's own | Absolute working directory (required under `pin.mechanism: local_program`). |
+| `command.pin` | object | no | absent | Optional host-enforced command pin metadata. |
 | `verify_ttl` | `<n><s\|m\|h\|d>` | no | `5s` | The longest a successful HTTP verification may be reused by the same plane instance. `0s` requires live verification on every eligible HTTP call. Stdio calls verify on their attached child channel. See [Tool and agent trust](/docs/tool-and-agent-trust/). |
 | `timeout` | `<n><s\|m\|h\|d>` | no | `30s` | Wall-clock budget for one outbound leg (the tool call; separately, the tool-list fetch and the RFC 8693 exchange). `0` is refused. |
 | `tools_allow` | map of tool name -> object | no | `{}` | The allowed tools and how each is published. Allowing a tool approves nothing: its approved digest is core's, at `trust.tools.<server>.items.<tool>` (see below). |
@@ -328,15 +329,15 @@ All of these are checked on **both** config load and the admin write path, so th
 | Refusal | Condition |
 |---|---|
 | server id may not contain `_` | the id is the first half of the `<server>_<tool>` routing key; with a separator inside it two different `(server, tool)` pairs render the same key and one `mcp_tool` grant silently names both. **Tool names may contain `_`** — only the id may not |
-| `command:` / `args:` / `env:` / `cwd:` on a network registration | those describe a child process |
+| `command:` on a network registration | describes a child process |
 | `url:` missing / not http(s) on a network registration | |
 | `url:` present on `transport: stdio` | the registration named two different servers |
-| `command:` missing on `transport: stdio` | there is no default and Busbar will not guess one |
-| `command:` not an absolute path | a bare name is resolved through `PATH`, so whoever controls Busbar's environment chooses the binary. Checked with `Path::is_absolute`, which is platform-correct (a drive-relative `\foo` on Windows is refused for the same reason) |
-| `cwd:` not absolute | |
-| `env:` name empty, or containing `=` or NUL | not a variable an exec can carry |
+| `command:` / `command.argv` missing on `transport: stdio` | there is no default and Busbar will not guess one |
+| `command.argv[0]` not an absolute path | a bare name is resolved through `PATH`, so whoever controls Busbar's environment chooses the binary (a drive-relative `\foo` on Windows is refused for the same reason) |
+| `command.cwd` not absolute | |
+| `command.env` name empty, or containing `=` or NUL | not a variable an exec can carry |
 | `upstream_credentials:` on `stdio` | stdio makes no network hop |
-| `local_program` with no `pin.key` equal to `command:` | a pin with nothing to verify with is not a pin |
+| `local_program` with no `pin.key` equal to `command.argv[0]` | a pin with nothing to verify with is not a pin |
 | `pin.key` beside `cert_spki` or `mtls` | the far end's key is core's `tls.pin_spki`; a key nothing compares reads as protection that does not exist |
 | `pin.mechanism: unpinned` carrying `pin.key` | key material never verified against reads as protection that does not exist |
 | `verify_ttl:` unparseable | parsed at boot so it lands on the operator, not on a silent fallback later |
