@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Validates and normalizes the plane's `format: 2` settings bag across boot, reload, and install.
+//! Validates and normalizes the plane's settings bag across boot, reload, and install.
 //! Core owns transport/TLS/stdio/auth fields under `servers.*`; the plane owns protocol policy and `resource`.
 
 use std::collections::BTreeSet;
@@ -286,29 +286,22 @@ pub(crate) fn settle(bag: &[u8]) -> Result<Settled, Fail> {
             }
         }
     };
-    let lifted = lift_endpoint(&mut top)?;
+    let _lifted = lift_endpoint(&mut top)?;
     match top.get("format").map(Value::as_u64) {
         Some(format) => current(top, format),
-        // A bag that registers nothing, apart from what core injects before open and an `mcp:` block,
-        // is an empty format-2 section.
-        None if top.iter().all(|(key, _)| {
-            match AsRef::<str>::as_ref(key) {
-                "public_url" | "caller_upstreams" => true,
-                "resource" => lifted,
-                _ => false,
+        None => {
+            if !top.contains_key("servers")
+                && top.iter().all(|(key, _)| {
+                    matches!(
+                        AsRef::<str>::as_ref(key),
+                        "public_url" | "caller_upstreams" | "resource"
+                    )
+                })
+            {
+                top.insert(String::from("servers"), json!({}));
             }
-        }) =>
-        {
-            top.insert(String::from("format"), Value::from(FORMAT));
-            top.insert(String::from("servers"), json!({}));
             current(top, Some(FORMAT))
         }
-        None => Err(Fail::refused_because(
-            refused::R_VERSION,
-            format!(
-                "the mcp plane's settings carry no `format`; write `format: {FORMAT}` with the registrations under `servers`"
-            ),
-        )),
     }
 }
 
@@ -542,14 +535,25 @@ mod declared_tests {
     }
 
     #[test]
-    fn settings_without_a_format_are_refused_and_no_settings_is_the_empty_section() {
+    fn settings_without_a_format_settle_under_servers_and_refuse_unknown_top_level_keys() {
         for bag in [
             &br#"{"files":{"url":"https://mcp.example/mcp","pin":{"mechanism":"unpinned"}}}"#[..],
-            br#"{"servers":{}}"#,
             br#"{"authorization_servers":["https://login.example.com"]}"#,
         ] {
             let error = settle(bag).expect_err(std::str::from_utf8(bag).unwrap());
-            assert!(error.text().contains("`format`"), "{}", error.text());
+            assert_eq!(error.code(), refused::R_CONFIG, "{}", error.text());
+            assert!(error.text().contains("unknown key"), "{}", error.text());
+        }
+        for bag in [
+            &br#"{"servers":{}}"#[..],
+            br#"{"servers":{"files":{"url":"https://mcp.example/mcp","pin":{"mechanism":"unpinned"}}}}"#,
+            br#"{"resource":{"authorization_servers":["https://login.example.com"]}}"#,
+        ] {
+            let settled = settle(bag)
+                .unwrap_or_else(|e| panic!("{}: {e:?}", std::str::from_utf8(bag).unwrap()));
+            let written = settled.config.expect("CONFIG");
+            let again = settle(&written).expect("normalized bag settles again");
+            assert_eq!(again.config, Some(written));
         }
         for empty in [
             &b""[..],
@@ -562,7 +566,7 @@ mod declared_tests {
             assert!(settled.section.servers.is_empty());
             assert_eq!(settled.resource, Resource::default());
             let config: Value = json::parse(&settled.config.expect("CONFIG")).expect("JSON");
-            assert_eq!(config, json!({"format": 2, "servers": {}}));
+            assert_eq!(config, json!({"servers": {}}));
         }
     }
 

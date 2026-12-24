@@ -98,7 +98,12 @@ body = "{ this is not json"
 status = 400
 
 [[migrate]]
-name = "a canonical bag opens with nothing to write back"
+name = "a bag without format opens with servers"
+bag = { servers = { files = { pin = { mechanism = "cert_spki" }, core_upstream = true } } }
+expect = { settled = {} }
+
+[[migrate]]
+name = "a canonical bag with format 2 opens with nothing to write back"
 bag = { format = 2, servers = { files = { pin = { mechanism = "cert_spki" }, core_upstream = true } } }
 expect = { settled = {} }
 
@@ -107,8 +112,8 @@ name = "settings newer than the plugin are refused"
 bag = { format = 3, servers = {} }
 expect = { refused = "R_VERSION" }
 
-# There is no earlier settings shape: registrations with no `format` marker are refused, nothing written.
+# Registrations must live under `servers`: flat top-level server entries are refused.
 [[migrate]]
-name = "settings without a format are refused"
+name = "registrations outside servers are refused"
 bag = { files = { url = "https://mcp.example.com/mcp", pin = { mechanism = "unpinned" } } }
-expect = { refused = "R_VERSION" }
+expect = { refused = "R_CONFIG" }

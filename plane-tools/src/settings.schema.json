@@ -4,7 +4,6 @@
   "anyOf": [
     {
       "type": "object",
-      "required": ["format"],
       "properties": {
         "format": { "type": "integer" },
         "canonical_uri": { "type": "string" },
@@ -1534,11 +1533,8 @@
           ]
         }
       },
-      "required": [
-        "format"
-      ],
       "additionalProperties": false,
-      "description": "Plane-owned raw tools section grammar: format 2, with the registrations under `servers`. Host-injected pools are not writable registration input. Core security/source policy, reserved-name checks, SecretRef resolution and module validation still apply.",
+      "description": "Plane-owned raw tools section grammar, with registrations under `servers`. Host-injected pools are not writable registration input. Core security/source policy, reserved-name checks, SecretRef resolution and module validation still apply.",
       "allOf": [
         {
           "if": {

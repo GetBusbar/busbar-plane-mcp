@@ -759,7 +759,6 @@ impl ToolsCfg {
                 def,
                 def.upstream_credentials
                     .or(self.all_server_upstream_credentials),
-                false,
             )?;
         }
         Ok(())
@@ -770,7 +769,6 @@ fn validate_connection(
     name: &str,
     def: &McpServerDefCfg,
     mode: Option<UpstreamCreds>,
-    migrating_legacy: bool,
 ) -> Result<(), String> {
     let at = format!("tools.{name}");
     if def.apps.enabled
@@ -785,7 +783,7 @@ fn validate_connection(
         return Ok(());
     }
     if def.transport.is_some_and(ServerTransport::spawns_child)
-        || ((migrating_legacy || !def.core_upstream || !def.url.is_empty())
+        || ((!def.core_upstream || !def.url.is_empty())
             && !url::Url::parse(&def.url).is_ok_and(|url| {
                 url.scheme() == "https"
                     && url.host_str().is_some()
@@ -798,7 +796,7 @@ fn validate_connection(
             "{at}: `upstream_credentials: connection` requires an HTTPS MCP endpoint"
         ));
     }
-    if !migrating_legacy && !def.core_upstream {
+    if !def.core_upstream {
         return Err(format!(
             "{at}: a per-user connection requires a core-owned upstream registration"
         ));
