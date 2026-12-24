@@ -20,8 +20,8 @@ and the caller's grants; the server's tool list is re-verified before a call (ve
 
 ## Config
 
-The `tools:` block is format 2 (`format: 2`, registrations under `servers`); a block with no `format`
-is refused. This image declares `/servers/*` to core.
+The `tools:` block places registrations under `servers` (`format` is optional and must be `2` if
+present). This image declares `/servers/*` to core.
 The authored registration carries core's `url` or `command: {argv, env?, cwd?, pin?}`, `tls`, `auth`,
 `upstream_credentials`, and optional boolean `allow_private` (default false). Core consumes these fields
 before validating or opening the plane. The remaining fields describe MCP protocol policy.
