@@ -1,0 +1,199 @@
+<!-- fleet:header:begin (rendered by `busbar-release plugin heal` from example-private/busbar-release template/ and busbar's plugins.yaml; edit it there) -->
+# busbar-plane-tools
+
+First-party signed kind:plane plugin cdylib: the mcp plane, packaged as a droppable busbar plugin. Drop the signed tarball into plugins/.
+
+| kind | alias | crate | busbar | license |
+|---|---|---|---|---|
+| `plane` | `mcp` | `busbar-plane-tools-plugin` | 1.6.0 (pinned in `.busbar-ref`) | Apache-2.0 |
+
+<!-- fleet:header:end -->
+
+## What it is for
+
+`busbar-plane-tools` is busbar's `kind: plane` plugin for the Model Context Protocol. It serves
+busbar's MCP endpoint (`POST /mcp`, its protected-resource metadata document, and the task-run
+route) to MCP clients speaking revisions `2026-07-28` (stateless), `2025-11-25`, `2025-06-18` and
+`2024-11-05` (event stream), and relays each admitted `tools/call` to the MCP server the operator
+registered, over HTTP or a `transport: stdio` child. Each call is held to the operator's approvals
+and the caller's grants; the server's tool list is re-verified before a call (verify-on-call).
+
+## Config
+
+The `tools:` block places registrations under `servers` (`format` is optional and must be `2` if
+present). This image declares `/servers/*` to core.
+The authored registration carries core's `url` or `command: {argv, env?, cwd?, pin?}`, `tls`, `auth`,
+`upstream_credentials`, and optional boolean `allow_private` (default false). Core consumes these fields
+before validating or opening the plane. The remaining fields describe MCP protocol policy.
+When an HTTP registration omits `upstream_credentials`, core uses the auth binding's style.
+`auth.connection` selects the caller's own upstream connection. Shared credentials and token exchange
+use `own`. An explicit mode must agree with the binding.
+There is no top-level core `upstreams:` section. `allow_private` is inapplicable to stdio;
+network permission applies only to that registration and never admits metadata or arbitrary tool URLs.
+A client identity is one secret reference containing the certificate chain and private key PEM.
+
+- `tools.servers.<id>`: one entry per registered MCP server, keyed by its id.
+  - `pin.mechanism`: `cert_spki` or `mtls` authenticates the server's certificate key, which is
+    pinned in `tls.pin_spki` (a `pin.key` beside them is refused). `local_program` identifies a
+    host-launched stdio program as described below. `unpinned` declares no authenticity root and
+    cannot approve tools. `pinned_pubkey` is refused because this build verifies no MCP manifest
+    signature.
+  - `tls`: this HTTPS server's TLS identity in core's upstream grammar (the same keys on every
+    plane): `pin_spki` (a list of SHA-256 SubjectPublicKeyInfo digests, any match passing, checked
+    on top of chain/name/validity verification, never instead of it), `trust` (a public PEM
+    certificate bundle trusted for this server only) and `client_identity` (one secret reference to
+    the PEM chain and key busbar presents). Core validates them before boot or reload publishes the
+    registration. Plaintext HTTP and stdio reject `tls:` rather than silently ignoring it. An absent
+    `tls:` keeps existing trust unchanged. The bundle does not widen the destination policy or
+    another server's trust. Changing it on reload changes new connections; retained work keeps its
+    previous generation's scoped trust until it ends.
+  - `tools_allow`, `prompts_allow`, `resources_allow`, `resource_templates_allow`: what it may
+    publish.
+  - `provider`: the name of a `providers:` library entry with `protocol: mcp` (or no protocol), which
+    supplies the connection (url or command, `auth`, `tls`); the registration keeps `pin` and
+    `tools_allow`. The exchange, its resource indicator and any OAuth binding are the entry's `auth`,
+    not registration keys.
+  - `verify_ttl`, `timeout`, `grants`, `max_input_required_rounds`, `max_caller_ask_rounds`,
+    `sampling_bounds`, `upstream_credentials`, `hooks`: the per-server rules.
+  - Private destinations: per-registration `allow_private` is a core-owned boolean, absent = false. A
+    host a tool argument names is always judged strictly: it is never admitted to a private, loopback
+    or cloud-metadata address.
+- `tools.hooks`: hooks attached to every server; `tools.upstream_credentials: own`: the default
+  credential mode. `passthrough` is refused both here and per server: upstream access must use the
+  server's own credential or its configured token exchange.
+- `tools.resource`: the endpoint's protected-resource facts.
+  - `authorization_servers`: the issuers that may mint tokens for it (optional; empty is no refusal,
+    a malformed entry is).
+  - `scopes_supported`: advisory scopes for the metadata document.
+  - `allowed_origins`: browser origins admitted; exact entries only, loopback is not implicit (list
+    `http://localhost:PORT`).
+- The endpoint's audience is core's: `tools.routes.<id>.audience` on the routes a caller's credential
+  is presented on. A `canonical_uri` written beside the block or inside `resource` is settled onto
+  those routes and written back there.
+
+An unknown key is refused. `validate` judges the block; a reload judges it again and refuses a
+malformed one.
+
+
+### MCP Apps gateway
+
+Each HTTP member may enable the [2026-01-26 Apps extension](https://github.com/modelcontextprotocol/ext-apps/blob/main/specification/2026-01-26/apps.mdx)
+with `apps.enabled: true`. Set `upstream_credentials: connection` for Apps alongside the member's
+OAuth registration. Downstream clients negotiate `io.modelcontextprotocol/ui` in an HTTP
+session's `initialize` capabilities, including on the 2024-11-05 message address.
+Stateless and line clients keep the model projection. The HTTP `initialize` response
+advertises the MIME types shared by the client and enabled members. The gateway records
+that decision for the session and applies current member policy on each request. Older
+session records use the model projection. To negotiate Apps, open a new HTTP session or
+initialize again on an existing 2024-11-05 message address. Defaults are:
+
+```yaml
+apps:
+  enabled: false
+  spec_version: 2026-01-26
+  mime_types: [text/html;profile=mcp-app]
+  max_resource_bytes: 1048576
+  allow_legacy_resource_meta: false
+  resources:
+    ui://example/view:
+      ui: {} # Exact approved resource _meta.ui; absent CSP has restrictive host defaults.
+      # digest: sha256:<digest of decoded HTML bytes> # Optional immutable content pin.
+```
+
+Put approved tool metadata in `tools_allow.<tool>.meta`, matching the upstream `_meta`.
+`meta.ui.resourceUri` must name an exact entry in `apps.resources`; local `resources_allow`
+and URI templates do not serve Apps HTML. `meta.ui.visibility` defaults to `[model, app]`.
+An Apps session receives all authorized tools and their metadata. Ordinary clients never see
+or call app-only tools. The authenticated downstream host must distinguish app-origin calls
+from model-origin calls and enforce same-server app visibility; the gateway cannot establish
+that distinction from a standard `tools/call` or a caller-supplied origin flag.
+
+Apps approvals use a domain-separated version-one SHA-256 digest over the definition,
+effective visibility, resource identity and full metadata. Legacy definition-only approvals
+cannot approve Apps tools. Tool metadata drift fails the existing trust check. Existing
+non-Apps tool hashes remain unchanged. The deprecated flat resource key is accepted only
+with the explicit compatibility setting; conflicting old/new resource identities fail.
+
+UI resource addresses are opaque, session-specific `ui://busbar/...` mappings. The same
+upstream URI stays separate across members, users, sessions, effective MIME profiles,
+public tool names and approval generations. After a mapping format update, fetch its
+tool listing or tool reply again to obtain the current address. Dynamic reads use MCP
+`resources/read` through the member's governed per-user connection. The gateway checks
+the caller's grants for the mapped server and public tool, and the underlying tool's trust
+verdict, before forwarding. It asks for all three decisions again after validating the reply
+and releases the HTML only when all three allow it. The release uses the session admitted at
+the start of the read. Core governs upstream OAuth credentials when making the fetch. The
+gateway preserves HTML bytes and approved CSP and permissions. Resource policies admit exact
+HTTPS/WSS origins and supported permission names. The gateway refuses drift, unsupported MIME,
+invalid base64, non-UTF-8 or oversized content.
+Resources without a content pin carry `_meta["io.busbar/mutable"]: true`. UI-only resources
+are discovered through tool metadata and may be omitted from `resources/list`.
+
+The gateway does not execute HTML. Browser rendering, HTML interpretation and sandbox/CSP
+enforcement remain the host's responsibility. Protocol fixture coverage is not a claim of
+interoperability with an external rendering host.
+
+### Host-launched stdio identity
+
+A `transport: stdio` server can use `pin.mechanism: local_program`. Its `pin.key` must equal
+its configured absolute `command` path exactly, and it must configure an explicit absolute
+`cwd`. This mechanism is confined to the host-owned program need; an HTTP registration cannot
+use it. Stdio refuses `cert_spki` and `mtls` because no TLS handshake authenticates their keys.
+The host runs the command directly with the admitted arguments and a cleared environment,
+resolves only its admitted environment references, and applies the admitted working directory.
+
+The plane requests a serial, newline-delimited command channel for the selected member.
+Core binds that channel to the live request admission. Its attachment supplies a slot,
+a generation and greeting information. The plane negotiates MCP on the attachment and
+checks the tool's live listing and trust before dispatch. These checks establish which
+operation a response belongs to within that admission. The host retains authority over
+the command, and the operator controls the executable and its inputs.
+
+A standalone interactive request from the child receives a refusal under its own request
+ID. A later admission cannot resume the original command attachment. Busbar refuses old
+native continuation handles before redemption. A stateless child can return an in-band
+input request and receive the caller's answers in a subsequent `tools/call`.
+
+## Input and resource limits
+
+Malformed endpoint URIs, protocol headers and tool parameter-header annotations are refused before
+dispatch. The destination policy checks both tool arguments and URL-bearing replies to relayed
+asks. Schema references must resolve inside the registered schema; an exhausted inspection budget
+refuses the request rather than inspecting only part of it. A host name in an argument is
+resolved and judged by its addresses, and a name that does not resolve is refused.
+
+Stdio servers must return a valid initialization result for a supported session revision or,
+after an initialization error, valid discovery advertising the supported modern revision before
+receiving tool requests. Negotiation currently tries initialization first to preserve supported
+session servers that do not answer requests before initialization. This differs from the modern
+specification's discovery-first recommendation; a modern server that does not answer initialization
+cannot be negotiated by this path. A partial host write is resumed from its remaining bytes.
+
+Local rendered responses are limited to 64 MiB, with bounded normalization work. Task-record
+listings retain at most 16 MiB and 16,384 rows per lookup. The local approval replay ledger holds
+65,536 live nonces; when full it refuses new approvals until entries expire, without forgetting
+previously spent approvals.
+
+## Diagnostics
+
+| code | slug | when |
+|---|---|---|
+| 7108 | `mcp-legacy-stream-ungoverned` | a `2024-11-05` event stream opened while the deployment runs the ungoverned chain (sessions unisolated); raised once per instance, and audited by the host |
+
+## Build
+
+```bash
+cargo build --release -p busbar-plane-tools-plugin --features dropped-in
+```
+
+## Tests
+
+```bash
+cargo test --workspace --locked
+```
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE).
+
+Canonical TLS identity example: `tls: {client_identity: {module: file, settings: {path: /run/secrets/client.pem}}}`. The referenced file contains both certificate chain and private key PEM.
